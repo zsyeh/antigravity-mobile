@@ -329,6 +329,24 @@ private enum DemoRouter {
         case ("DELETE", "/gateway/launchpad-shortcuts"):
             return rawJSON(gw.resetLaunchpadShortcuts())
 
+        case ("GET", "/gateway/folders"):
+            return rawJSON(gw.conversationFoldersPayload())
+
+        case ("PUT", "/gateway/folders"), ("POST", "/gateway/folders"):
+            return rawJSON(gw.saveConversationFolders(data: body))
+
+        case ("DELETE", "/gateway/folders"):
+            return rawJSON(gw.resetConversationFolders())
+
+        case ("GET", "/gateway/codex-relay/sessions"):
+            return json(["available": true, "sessions": [], "relayedCascadeIds": []])
+
+        case ("GET", "/gateway/codex-relay/session"):
+            return json(["error": "demo mode has no local codex sessions"], status: 404)
+
+        case ("GET", "/gateway/relay-config"):
+            return json(["enabled": false, "mode": "official", "endpoint": "", "publicUrl": "", "tokenConfigured": false, "disableWeb": false, "restartRequired": false])
+
         case ("POST", "/gateway/tasks/background"):
             return json(gw.globalBackgroundTasksPayload())
 

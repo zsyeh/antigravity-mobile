@@ -2235,6 +2235,45 @@ final class DemoGateway: @unchecked Sendable {
         return (try? JSONEncoder().encode(resp)) ?? Data("{\"customized\":false,\"items\":[]}".utf8)
     }
 
+    private static var demoConversationFolders: [ConversationFolder] = []
+
+    func conversationFoldersPayload() -> Data {
+        lock.lock()
+        let resp = ConversationFoldersResponse(
+            version: 1,
+            updatedAt: Self.iso(Date()),
+            folders: Self.demoConversationFolders
+        )
+        lock.unlock()
+        return (try? JSONEncoder().encode(resp)) ?? Data("{\"version\":1,\"folders\":[]}".utf8)
+    }
+
+    func saveConversationFolders(data: Data) -> Data {
+        struct Payload: Decodable {
+            let folders: [ConversationFolder]
+        }
+        if let decoded = try? JSONDecoder().decode(Payload.self, from: data) {
+            lock.lock()
+            Self.demoConversationFolders = Array(decoded.folders.prefix(ConversationFolderStore.maxFolders))
+            let resp = ConversationFoldersResponse(
+                version: 1,
+                updatedAt: Self.iso(Date()),
+                folders: Self.demoConversationFolders
+            )
+            lock.unlock()
+            return (try? JSONEncoder().encode(resp)) ?? Data("{\"version\":1,\"folders\":[]}".utf8)
+        }
+        return conversationFoldersPayload()
+    }
+
+    func resetConversationFolders() -> Data {
+        lock.lock()
+        Self.demoConversationFolders = []
+        let resp = ConversationFoldersResponse(version: 1, updatedAt: Self.iso(Date()), folders: [])
+        lock.unlock()
+        return (try? JSONEncoder().encode(resp)) ?? Data("{\"version\":1,\"folders\":[]}".utf8)
+    }
+
     private struct DemoModelPrefEntry {
         var favoriteModel1: String
         var favoriteModel2: String

@@ -566,6 +566,186 @@ extension APIClient {
         )
     }
 
+    /// 获取用户自定义会话文件夹配置（GET /gateway/folders）。
+    public func fetchConversationFolders(baseURL: URL) async throws -> ConversationFoldersResponse {
+        try await gatewayJSONRequest(
+            method: "GET",
+            path: "gateway/folders",
+            baseURL: baseURL,
+            failurePrefix: String(localized: "获取文件夹配置失败")
+        )
+    }
+
+    /// 保存用户自定义会话文件夹配置（PUT /gateway/folders）。
+    public func saveConversationFolders(_ folders: [ConversationFolder], baseURL: URL) async throws -> ConversationFoldersResponse {
+        let body = try JSONEncoder().encode(ConversationFoldersUpdateRequest(folders: folders))
+        return try await gatewayJSONRequest(
+            method: "PUT",
+            path: "gateway/folders",
+            bodyData: body,
+            baseURL: baseURL,
+            failurePrefix: String(localized: "保存文件夹配置失败")
+        )
+    }
+
+    /// 清空用户自定义会话文件夹配置（DELETE /gateway/folders）。
+    public func resetConversationFolders(baseURL: URL) async throws -> ConversationFoldersResponse {
+        try await gatewayJSONRequest(
+            method: "DELETE",
+            path: "gateway/folders",
+            baseURL: baseURL,
+            failurePrefix: String(localized: "清空文件夹配置失败")
+        )
+    }
+
+    // MARK: - Codex Relay (codex reley) 本机 Codex 会话读取与接力
+
+    /// 获取本机 `~/.codex` 会话列表与已接力映射（GET /gateway/codex-relay/sessions）。
+    public func fetchCodexRelaySessions(
+        limit: Int = 120,
+        includeArchived: Bool = false,
+        baseURL: URL
+    ) async throws -> CodexRelaySessionsResponse {
+        var components = URLComponents(url: baseURL.appendingPathComponent("gateway/codex-relay/sessions"), resolvingAgainstBaseURL: false)
+        var queryItems = [URLQueryItem(name: "limit", value: String(limit))]
+        if includeArchived {
+            queryItems.append(URLQueryItem(name: "includeArchived", value: "true"))
+        }
+        components?.queryItems = queryItems
+        guard let url = components?.url else { throw APIError.invalidURL }
+        var request = URLRequest(url: url)
+        request.httpMethod = "GET"
+        request.timeoutInterval = 15
+
+        let reqEpoch = GatewayRuntimeState.shared.epoch
+        let (data, response) = try await transport.send(request: request)
+        guard let http = response as? HTTPURLResponse else {
+            throw APIError.networkError("Invalid response type")
+        }
+        guard (200...299).contains(http.statusCode) else {
+            if http.statusCode == 401 {
+                postTokenRevokedIfCurrentEpoch(reqEpoch, url: request.url, data: data)
+            }
+            let msg = (try? JSONDecoder().decode(GatewayErrorBody.self, from: data))?.error
+                ?? String(data: data, encoding: .utf8)
+                ?? "HTTP \(http.statusCode)"
+            throw APIError.serverError(statusCode: http.statusCode, message: msg)
+        }
+        return try JSONDecoder().decode(CodexRelaySessionsResponse.self, from: data)
+    }
+
+    /// 获取某条 Codex 会话的完整清洗后对话记录（GET /gateway/codex-relay/session?id=...）。
+    public func fetchCodexRelaySessionDetail(
+        sessionId: String,
+        limit: Int = 150,
+        baseURL: URL
+    ) async throws -> CodexRelaySessionDetailResponse {
+        var components = URLComponents(url: baseURL.appendingPathComponent("gateway/codex-relay/session"), resolvingAgainstBaseURL: false)
+        components?.queryItems = [
+            URLQueryItem(name: "id", value: sessionId),
+            URLQueryItem(name: "limit", value: String(limit))
+        ]
+        guard let url = components?.url else { throw APIError.invalidURL }
+        var request = URLRequest(url: url)
+        request.httpMethod = "GET"
+        request.timeoutInterval = 20
+
+        let reqEpoch = GatewayRuntimeState.shared.epoch
+        let (data, response) = try await transport.send(request: request)
+        guard let http = response as? HTTPURLResponse else {
+            throw APIError.networkError("Invalid response type")
+        }
+        guard (200...299).contains(http.statusCode) else {
+            if http.statusCode == 401 {
+                postTokenRevokedIfCurrentEpoch(reqEpoch, url: request.url, data: data)
+            }
+            let msg = (try? JSONDecoder().decode(GatewayErrorBody.self, from: data))?.error
+                ?? String(data: data, encoding: .utf8)
+                ?? "HTTP \(http.statusCode)"
+            throw APIError.serverError(statusCode: http.statusCode, message: msg)
+        }
+        return try JSONDecoder().decode(CodexRelaySessionDetailResponse.self, from: data)
+    }
+
+    /// 将指定 Codex 会话上下文接力到本机 Antigravity 并继续对话（POST /gateway/codex-relay/continue）。
+    public func continueCodexRelaySession(
+        sessionId: String,
+        prompt: String,
+        workspaceUri: String?,
+        model: String? = nil,
+        maxHistoryMessages: Int? = nil,
+        baseURL: URL
+    ) async throws -> CodexRelayContinueResponse {
+        try await gatewayPost(
+            path: "gateway/codex-relay/continue",
+            body: CodexRelayContinueRequest(
+                sessionId: sessionId,
+                prompt: prompt.trimmingCharacters(in: .whitespacesAndNewlines),
+                workspaceUri: workspaceUri,
+                model: model,
+                maxHistoryMessages: maxHistoryMessages
+            ),
+            baseURL: baseURL,
+            timeout: 30,
+            failurePrefix: String(localized: "接力 Codex 对话失败")
+        )
+    }
+
+    // MARK: - 自备 VPS 中继配置 (/gateway/relay-config)
+
+    public func fetchCustomRelayConfig(baseURL: URL) async throws -> CustomRelayConfigResponse {
+        try await gatewayJSONRequest(
+            method: "GET",
+            path: "gateway/relay-config",
+            baseURL: baseURL,
+            failurePrefix: String(localized: "获取自建 VPS 中继配置失败")
+        )
+    }
+
+    public func saveCustomRelayConfig(
+        enabled: Bool,
+        endpoint: String,
+        token: String?,
+        publicURL: String?,
+        disableWeb: Bool?,
+        baseURL: URL
+    ) async throws -> CustomRelayConfigResponse {
+        let body = try JSONEncoder().encode(CustomRelayConfigUpdateRequest(
+            enabled: enabled,
+            endpoint: endpoint.trimmingCharacters(in: .whitespacesAndNewlines),
+            token: token?.trimmingCharacters(in: .whitespacesAndNewlines),
+            publicUrl: publicURL?.trimmingCharacters(in: .whitespacesAndNewlines),
+            disableWeb: disableWeb
+        ))
+        return try await gatewayJSONRequest(
+            method: "PUT",
+            path: "gateway/relay-config",
+            bodyData: body,
+            baseURL: baseURL,
+            failurePrefix: String(localized: "保存自建 VPS 中继配置失败")
+        )
+    }
+
+    public func testCustomRelayConfig(endpoint: String?, baseURL: URL) async throws -> CustomRelayTestResponse {
+        try await gatewayPost(
+            path: "gateway/relay-config/test",
+            body: CustomRelayTestRequest(endpoint: endpoint?.trimmingCharacters(in: .whitespacesAndNewlines)),
+            baseURL: baseURL,
+            timeout: 15,
+            failurePrefix: String(localized: "测试 VPS 中继连通性失败")
+        )
+    }
+
+    public func restartGatewayForRelayConfig(baseURL: URL) async throws -> CustomRelayRestartResponse {
+        try await gatewayPost(
+            path: "gateway/relay-config/restart",
+            body: EmptyBody(),
+            baseURL: baseURL,
+            timeout: 10,
+            failurePrefix: String(localized: "重启网关失败")
+        )
+    }
+
     /// 获取当前账号跨端保存的首选/次选常用模型（GET /gateway/model-preferences）。
     public func fetchModelPreferences(baseURL: URL) async throws -> ModelPreferencesResponse {
         try await gatewayJSONRequest(

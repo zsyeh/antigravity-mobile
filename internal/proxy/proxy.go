@@ -831,6 +831,34 @@ func (p *Proxy) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		p.HandleLaunchpadShortcuts(w, r)
 		return
 	}
+	if r.URL.Path == "/gateway/folders" {
+		p.HandleConversationFolders(w, r)
+		return
+	}
+	if r.URL.Path == "/gateway/codex-relay/sessions" {
+		p.HandleCodexRelaySessions(w, r)
+		return
+	}
+	if r.URL.Path == "/gateway/codex-relay/session" {
+		p.HandleCodexRelaySessionDetail(w, r)
+		return
+	}
+	if r.URL.Path == "/gateway/codex-relay/continue" {
+		p.HandleCodexRelayContinue(w, r)
+		return
+	}
+	if r.URL.Path == "/gateway/relay-config" {
+		p.HandleRelayConfig(w, r)
+		return
+	}
+	if r.URL.Path == "/gateway/relay-config/test" {
+		p.HandleRelayConfigTest(w, r)
+		return
+	}
+	if r.URL.Path == "/gateway/relay-config/restart" {
+		p.HandleRelayConfigRestart(w, r)
+		return
+	}
 	if r.URL.Path == "/gateway/models" {
 		p.HandleModels(w, r)
 		return

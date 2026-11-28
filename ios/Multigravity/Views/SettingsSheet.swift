@@ -171,6 +171,27 @@ public struct SettingsSheet: View {
                             }
                     }
                     .padding(.vertical, 2)
+
+                    if settings.isPaired && !settings.isDemoMode {
+                        NavigationLink {
+                            CustomRelaySettingsView()
+                        } label: {
+                            HStack(spacing: 10) {
+                                Image(systemName: "server.rack")
+                                    .font(.system(size: 14, weight: .semibold))
+                                    .foregroundColor(.teal)
+                                VStack(alignment: .leading, spacing: 2) {
+                                    Text("自建 VPS 网关 / 中继 (BYO-Relay)")
+                                        .font(.system(size: 14.5, weight: .medium))
+                                        .foregroundColor(.primary)
+                                    Text(settings.relayServerURL ?? String(localized: "配置自备 VPS 的 mgy-relay 隧道"))
+                                        .font(.system(size: 11.5, design: settings.relayServerURL != nil ? .monospaced : .default))
+                                        .foregroundColor(.secondary)
+                                        .lineLimit(1)
+                                }
+                            }
+                        }
+                    }
                 }
                 
                 // MARK: - 3. 模型
