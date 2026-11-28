@@ -1,0 +1,74 @@
+name: Build iOS Unsigned IPA
+
+on:
+  push:
+    branches:
+      - build/ios-ipa
+  workflow_dispatch:
+
+jobs:
+  build-ios:
+    name: Build iOS Unsigned IPA
+    runs-on: macos-latest
+    steps:
+      - name: Checkout Repository
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+        with:
+          fetch-depth: 2
+
+      - name: Archive iOS App (Unsigned Release)
+        run: |
+          xcodebuild -version
+          xcodebuild \
+            -project ios/Multigravity.xcodeproj \
+            -scheme Multigravity \
+            -configuration Release \
+            -destination 'generic/platform=iOS' \
+            -derivedDataPath "$RUNNER_TEMP/mgy-ios-dd" \
+            -archivePath "$RUNNER_TEMP/Multigravity.xcarchive" \
+            CODE_SIGN_IDENTITY="" \
+            CODE_SIGNING_REQUIRED=NO \
+            CODE_SIGNING_ALLOWED=NO \
+            clean archive
+
+      - name: Package & Verify Unsigned IPA
+        run: |
+          set -euo pipefail
+          SHORT_SHA="$(git rev-parse --short HEAD~1)"
+          APP_SRC="$RUNNER_TEMP/Multigravity.xcarchive/Products/Applications/Multigravity.app"
+          if [ ! -d "$APP_SRC" ]; then
+            echo "❌ 未找到归档后的 Multigravity.app"
+            exit 1
+          fi
+
+          STAGE_DIR="$RUNNER_TEMP/ipa-stage"
+          rm -rf "$STAGE_DIR"
+          mkdir -p "$STAGE_DIR/Payload" dist
+          cp -a "$APP_SRC" "$STAGE_DIR/Payload/Multigravity.app"
+
+          find "$STAGE_DIR/Payload/Multigravity.app" \
+            \( -name "_CodeSignature" -o -name "embedded.mobileprovision" -o -name "*.mobileprovision" \) \
+            -exec rm -rf {} +
+
+          VER="$(/usr/libexec/PlistBuddy -c 'Print :CFBundleShortVersionString' "$STAGE_DIR/Payload/Multigravity.app/Info.plist")"
+          OUT_IPA="$GITHUB_WORKSPACE/dist/Multigravity-v${VER}-${SHORT_SHA}-unsigned.ipa"
+          rm -f "$OUT_IPA"
+          (cd "$STAGE_DIR" && zip -qr -y -9 "$OUT_IPA" Payload)
+
+          unzip -tq "$OUT_IPA"
+          ls -lh "$OUT_IPA"
+          shasum -a 256 "$OUT_IPA"
+          /usr/libexec/PlistBuddy \
+            -c "Print :CFBundleIdentifier" \
+            -c "Print :CFBundleShortVersionString" \
+            -c "Print :CFBundleVersion" \
+            -c "Print :MinimumOSVersion" \
+            "$STAGE_DIR/Payload/Multigravity.app/Info.plist"
+          file "$STAGE_DIR/Payload/Multigravity.app/Multigravity"
+
+      - name: Upload iOS IPA Artifact
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
+        with:
+          name: ios-ipa
+          path: dist/*.ipa
+          retention-days: 14
