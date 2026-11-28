@@ -817,6 +817,7 @@ func runGatewayServerOnce(mode gatewayMode, args []string) string {
 						insp.ResetBackoff()
 						insp.ForceScan()
 					}
+					p.NotifyAccountSwitched(accountID)
 					p.RefreshLiveModelsAfterSwitch(watcherCtx)
 					return nil
 				},
@@ -2456,6 +2457,7 @@ func buildRouterWithOptions(
 				insp.Scan()
 			}
 		}
+		p.NotifyAccountSwitched(targetID)
 		p.RefreshLiveModelsAfterSwitch(r.Context())
 		slog.Info(fmt.Sprintf("[Cockpit] Account switched successfully to: %s", targetID))
 		writeJSON(w, http.StatusOK, map[string]any{

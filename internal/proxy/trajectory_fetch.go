@@ -75,11 +75,15 @@ func (p *Proxy) fetchUpstreamTrajectoryWithContext(ctx context.Context, cascadeI
 	// But if the cascade was just mutated (send/revert/cancel/interaction), bypass idle TTLs
 	// so upstream commit lag never gets pinned in cache for 60s.
 	maxAge := 800 * time.Millisecond
-	if isCascadeRecentlyMutated(cascadeID) {
+	activeID := ResolveActiveCascadeID(cascadeID)
+	if activeID == "" {
+		activeID = cascadeID
+	}
+	if isCascadeRecentlyMutated(cascadeID) || (activeID != cascadeID && isCascadeRecentlyMutated(activeID)) {
 		maxAge = 250 * time.Millisecond
 	} else {
 		tc.trajCacheMu.RLock()
-		if cached, ok := tc.trajCache[cascadeID]; ok && cached.port == port {
+		if cached, ok := tc.trajCache[activeID]; ok && cached != nil && cached.data != nil && cached.port == port {
 			if cached.data.Status != "" && cached.data.Status != "CASCADE_RUN_STATUS_RUNNING" {
 				hasTitle := (cached.data.Trajectory.Annotations != nil && cached.data.Trajectory.Annotations.Title != "") ||
 					cached.data.Trajectory.Summary != ""
@@ -95,8 +99,10 @@ func (p *Proxy) fetchUpstreamTrajectoryWithContext(ctx context.Context, cascadeI
 
 	resp, err := p.fetchUpstreamTrajectoryWithMaxAgeContext(ctx, cascadeID, port, token, maxAge)
 	// Fallback: If not found or empty steps, try loading from disk via LoadTrajectory and retry once.
-	// Skip pointless LoadTrajectory retries when the trajectory was already loaded but exceeded our size cap.
-	if (err != nil || (resp != nil && len(resp.Trajectory.Steps) == 0)) && !errors.Is(err, errUpstreamTrajectoryTooLarge) && port > 0 {
+	// Skip pointless LoadTrajectory retries when the trajectory was already loaded but exceeded our size cap,
+	// and skip for stitched conversations because per-segment LoadTrajectory is handled inside
+	// fetchUpstreamTrajectoryWithMaxAgeContext (deleting tc.trajCache[rootID] here would wipe sealed Segment 0).
+	if (err != nil || (resp != nil && len(resp.Trajectory.Steps) == 0)) && !errors.Is(err, errUpstreamTrajectoryTooLarge) && port > 0 && len(GetStitchChainSegments(cascadeID)) <= 1 {
 		if ctx != nil && ctx.Err() != nil {
 			return nil, ctx.Err()
 		}
@@ -317,6 +323,10 @@ func (p *Proxy) SyncHistoricalTrajectories(port int, token string) error {
 		if defaultTrajCache.loadedCascades[cascadeID] || IsDeletedCascade(cascadeID) {
 			continue
 		}
+		if IsSealedHistoricalStitchSegment(cascadeID) {
+			defaultTrajCache.loadedCascades[cascadeID] = true
+			continue
+		}
 
 		info, err := entry.Info()
 		if err != nil {
@@ -451,13 +461,21 @@ func (p *Proxy) fetchUpstreamTrajectoryWithMaxAge(cascadeID string, port int, to
 	return p.fetchUpstreamTrajectoryWithMaxAgeContext(context.Background(), cascadeID, port, token, maxAge)
 }
 
-func (p *Proxy) fetchUpstreamTrajectoryWithMaxAgeContext(ctx context.Context, cascadeID string, port int, token string, maxAge time.Duration) (*upstreamTrajectoryResp, error) {
+func stitchedTrajectoryCacheKey(rootID string) string {
+	rootID = strings.TrimSpace(rootID)
+	if rootID == "" {
+		return ""
+	}
+	return "stitched:" + rootID
+}
+
+func (p *Proxy) fetchSingleSegmentTrajectory(ctx context.Context, cascadeID string, port int, token string, maxAge time.Duration) (*upstreamTrajectoryResp, error) {
 	if IsDeletedCascade(cascadeID) {
 		return nil, fmt.Errorf("cascade trajectory %s has been deleted", cascadeID)
 	}
 
 	defaultTrajCache.trajCacheMu.RLock()
-	if cached, ok := defaultTrajCache.trajCache[cascadeID]; ok && cached.port == port {
+	if cached, ok := defaultTrajCache.trajCache[cascadeID]; ok && cached != nil && cached.data != nil && cached.port == port {
 		if time.Since(cached.fetchedAt) < maxAge {
 			defaultTrajCache.trajCacheMu.RUnlock()
 			return cached.data, nil
@@ -466,11 +484,202 @@ func (p *Proxy) fetchUpstreamTrajectoryWithMaxAgeContext(ctx context.Context, ca
 	defaultTrajCache.trajCacheMu.RUnlock()
 
 	// Coalesce concurrent cache misses for the same cascade into one upstream request,
-	// using a detached 10s upstream context so a short-deadline caller (e.g. 500ms probe)
+	// using a detached upstream context so a short-deadline caller (e.g. 500ms probe)
 	// cannot cancel a shared in-flight fetch for stream subscribers.
 	return trajFlights.doCtx(ctx, cascadeID, func(upCtx context.Context) (*upstreamTrajectoryResp, error) {
 		return p.fetchUpstreamTrajectoryUncached(upCtx, cascadeID, port, token)
 	})
+}
+
+// fetchHistoricalSegmentTrajectory returns a sealed prior segment (before the active leaf) in a stitched chain.
+// Once a prior segment has been fetched with non-empty steps, it is immutable across account/port switches,
+// so we reuse the in-memory cached steps without repeatedly polling or calling LoadTrajectory on upstream.
+func (p *Proxy) fetchHistoricalSegmentTrajectory(ctx context.Context, cascadeID string, port int, token string) (*upstreamTrajectoryResp, error) {
+	if IsDeletedCascade(cascadeID) {
+		return nil, fmt.Errorf("cascade trajectory %s has been deleted", cascadeID)
+	}
+
+	defaultTrajCache.trajCacheMu.RLock()
+	var staleData *upstreamTrajectoryResp
+	if cached, ok := defaultTrajCache.trajCache[cascadeID]; ok && cached != nil && cached.data != nil {
+		staleData = cached.data
+		if len(cached.data.Trajectory.Steps) > 0 && cached.data.Status != "CASCADE_RUN_STATUS_RUNNING" {
+			data := cached.data
+			defaultTrajCache.trajCacheMu.RUnlock()
+			saveSealedSegmentToDisk(cascadeID, data)
+			return data, nil
+		}
+	}
+	defaultTrajCache.trajCacheMu.RUnlock()
+
+	// Second tier: local persisted snapshot on disk (~/.multigravity/stitch_cache/<id>.json.gz).
+	// Avoids calling GetCascadeTrajectory / LoadTrajectory across accounts after a gateway restart.
+	if diskData := loadSealedSegmentFromDisk(cascadeID); diskData != nil {
+		defaultTrajCache.trajCacheMu.Lock()
+		defaultTrajCache.trajCache[cascadeID] = &trajectoryCacheEntry{
+			fetchedAt: time.Now(),
+			port:      port,
+			data:      diskData,
+		}
+		defaultTrajCache.evictTrajCacheLocked()
+		defaultTrajCache.trajCacheMu.Unlock()
+		return diskData, nil
+	}
+
+	segResp, err := p.fetchSingleSegmentTrajectory(ctx, cascadeID, port, token, 5*time.Second)
+	if (err != nil || (segResp != nil && len(segResp.Trajectory.Steps) == 0)) && !errors.Is(err, errUpstreamTrajectoryTooLarge) && port > 0 && (ctx == nil || ctx.Err() == nil) {
+		loadKey := fmt.Sprintf("hist:%d:%s", port, cascadeID)
+		defaultTrajCache.loadedCascadesMu.RLock()
+		alreadyLoadedEmpty := err == nil && defaultTrajCache.loadedCascades[loadKey]
+		defaultTrajCache.loadedCascadesMu.RUnlock()
+		if !alreadyLoadedEmpty {
+			if loadErr := p.LoadTrajectory(cascadeID, port, token); loadErr == nil {
+				defaultTrajCache.loadedCascadesMu.Lock()
+				if defaultTrajCache.loadedCascades == nil {
+					defaultTrajCache.loadedCascades = make(map[string]bool)
+				}
+				defaultTrajCache.loadedCascades[loadKey] = true
+				defaultTrajCache.loadedCascadesMu.Unlock()
+
+				defaultTrajCache.trajCacheMu.Lock()
+				delete(defaultTrajCache.trajCache, cascadeID)
+				defaultTrajCache.trajCacheMu.Unlock()
+				trajFlights.forget(cascadeID)
+				if retryResp, retryErr := p.fetchSingleSegmentTrajectory(ctx, cascadeID, port, token, 0); retryErr == nil && retryResp != nil {
+					segResp, err = retryResp, nil
+				}
+			}
+		}
+	}
+	if err == nil && segResp != nil && len(segResp.Trajectory.Steps) > 0 && segResp.Status != "CASCADE_RUN_STATUS_RUNNING" {
+		saveSealedSegmentToDisk(cascadeID, segResp)
+		return segResp, nil
+	}
+	if (err != nil || segResp == nil || len(segResp.Trajectory.Steps) == 0) && staleData != nil && len(staleData.Trajectory.Steps) > 0 {
+		return staleData, nil
+	}
+	return segResp, err
+}
+
+func (p *Proxy) fetchUpstreamTrajectoryWithMaxAgeContext(ctx context.Context, cascadeID string, port int, token string, maxAge time.Duration) (*upstreamTrajectoryResp, error) {
+	if IsDeletedCascade(cascadeID) {
+		return nil, fmt.Errorf("cascade trajectory %s has been deleted", cascadeID)
+	}
+
+	segments := GetStitchChainSegments(cascadeID)
+	if len(segments) <= 1 {
+		return p.fetchSingleSegmentTrajectory(ctx, cascadeID, port, token, maxAge)
+	}
+
+	rootID := ResolveVisibleRootCascadeID(cascadeID)
+	stitchedKey := stitchedTrajectoryCacheKey(rootID)
+	if stitchedKey != "" && maxAge > 0 {
+		defaultTrajCache.trajCacheMu.RLock()
+		if cached, ok := defaultTrajCache.trajCache[stitchedKey]; ok && cached != nil && cached.data != nil && cached.port == port {
+			if time.Since(cached.fetchedAt) < maxAge {
+				data := cached.data
+				defaultTrajCache.trajCacheMu.RUnlock()
+				return data, nil
+			}
+		}
+		defaultTrajCache.trajCacheMu.RUnlock()
+	}
+
+	var combined *upstreamTrajectoryResp
+	var allSteps []TrajectoryStep
+
+	for i, seg := range segments {
+		var segResp *upstreamTrajectoryResp
+		var err error
+		if i < len(segments)-1 {
+			segResp, err = p.fetchHistoricalSegmentTrajectory(ctx, seg.CascadeID, port, token)
+		} else {
+			defaultTrajCache.trajCacheMu.RLock()
+			var prevLeafData *upstreamTrajectoryResp
+			if cached, ok := defaultTrajCache.trajCache[seg.CascadeID]; ok && cached != nil && cached.data != nil {
+				prevLeafData = cached.data
+			}
+			defaultTrajCache.trajCacheMu.RUnlock()
+
+			segResp, err = p.fetchSingleSegmentTrajectory(ctx, seg.CascadeID, port, token, maxAge)
+			if err != nil && !errors.Is(err, errUpstreamTrajectoryTooLarge) && port > 0 && (ctx == nil || ctx.Err() == nil) {
+				if loadErr := p.LoadTrajectory(seg.CascadeID, port, token); loadErr == nil {
+					defaultTrajCache.trajCacheMu.Lock()
+					delete(defaultTrajCache.trajCache, seg.CascadeID)
+					defaultTrajCache.trajCacheMu.Unlock()
+					trajFlights.forget(seg.CascadeID)
+					if retryResp, retryErr := p.fetchSingleSegmentTrajectory(ctx, seg.CascadeID, port, token, 0); retryErr == nil && retryResp != nil {
+						segResp, err = retryResp, nil
+					}
+				}
+			}
+			if (err != nil || segResp == nil) && prevLeafData != nil {
+				segResp, err = prevLeafData, nil
+			}
+		}
+		if err != nil || segResp == nil {
+			// If any segment fails and has no cached fallback, return the last complete stitched snapshot
+			// (or error) rather than silently omitting a segment and shifting all step indices backwards.
+			if stitchedKey != "" {
+				defaultTrajCache.trajCacheMu.RLock()
+				if prevCombined, ok := defaultTrajCache.trajCache[stitchedKey]; ok && prevCombined != nil && prevCombined.data != nil {
+					data := prevCombined.data
+					defaultTrajCache.trajCacheMu.RUnlock()
+					return data, nil
+				}
+				defaultTrajCache.trajCacheMu.RUnlock()
+			}
+			if err != nil {
+				return nil, err
+			}
+			return nil, fmt.Errorf("segment trajectory %s unavailable", seg.CascadeID)
+		}
+		if combined == nil {
+			cp := *segResp
+			combined = &cp
+		}
+		if i > 0 {
+			allSteps = append(allSteps, makeAccountSwitchMarkerStep(seg.AccountID, seg.CreatedAt))
+		}
+		allSteps = append(allSteps, segResp.Trajectory.Steps...)
+		if i == len(segments)-1 {
+			combined.Status = segResp.Status
+			combined.PendingAgentMessages = segResp.PendingAgentMessages
+			if segResp.Trajectory.TrajectoryID != "" {
+				combined.Trajectory.TrajectoryID = segResp.Trajectory.TrajectoryID
+			}
+			if len(segResp.Trajectory.ExecutorMetadatas) > 0 {
+				combined.Trajectory.ExecutorMetadatas = segResp.Trajectory.ExecutorMetadatas
+			}
+		}
+	}
+	if combined == nil {
+		return p.fetchSingleSegmentTrajectory(ctx, cascadeID, port, token, maxAge)
+	}
+	combined.Trajectory.CascadeID = rootID
+	combined.Trajectory.Steps = allSteps
+
+	if stitchedKey != "" {
+		sig := rawTrajectorySignature(combined)
+		defaultTrajCache.trajCacheMu.Lock()
+		var prevParsed *TrajectoryDetails
+		var prevSig string
+		if prev, ok := defaultTrajCache.trajCache[stitchedKey]; ok && prev != nil && prev.parsed != nil && prev.parsedSig == sig {
+			prevParsed = prev.parsed
+			prevSig = prev.parsedSig
+		}
+		defaultTrajCache.trajCache[stitchedKey] = &trajectoryCacheEntry{
+			fetchedAt: time.Now(),
+			port:      port,
+			data:      combined,
+			parsedSig: prevSig,
+			parsed:    prevParsed,
+		}
+		defaultTrajCache.evictTrajCacheLocked()
+		defaultTrajCache.trajCacheMu.Unlock()
+	}
+
+	return combined, nil
 }
 
 // trajFlightGroup is a minimal singleflight keyed by cascade ID.
@@ -919,13 +1128,22 @@ func (p *Proxy) ParseTrajectoryDetailsCached(rawResp *upstreamTrajectoryResp) Tr
 	}
 	cid := rawResp.Trajectory.CascadeID
 	sig := rawTrajectorySignature(rawResp)
+	stitchedKey := stitchedTrajectoryCacheKey(cid)
 	if cid != "" && sig != "" {
 		defaultTrajCache.trajCacheMu.RLock()
-		if cached, ok := defaultTrajCache.trajCache[cid]; ok && cached.data == rawResp && cached.parsed != nil && cached.parsedSig == sig {
+		if cached, ok := defaultTrajCache.trajCache[cid]; ok && cached != nil && cached.data == rawResp && cached.parsed != nil && cached.parsedSig == sig {
 			cp := *cached.parsed
 			defaultTrajCache.trajCacheMu.RUnlock()
 			cp.ProceedDismissed = cp.CanProceed && IsProceedDismissed(cp.CascadeID, cp.TotalSteps)
 			return cp
+		}
+		if stitchedKey != "" {
+			if cached, ok := defaultTrajCache.trajCache[stitchedKey]; ok && cached != nil && (cached.data == rawResp || cached.parsedSig == sig) && cached.parsed != nil && cached.parsedSig == sig {
+				cp := *cached.parsed
+				defaultTrajCache.trajCacheMu.RUnlock()
+				cp.ProceedDismissed = cp.CanProceed && IsProceedDismissed(cp.CascadeID, cp.TotalSteps)
+				return cp
+			}
 		}
 		defaultTrajCache.trajCacheMu.RUnlock()
 	}
@@ -934,9 +1152,14 @@ func (p *Proxy) ParseTrajectoryDetailsCached(rawResp *upstreamTrajectoryResp) Tr
 	if cid != "" && sig != "" {
 		stored := details
 		defaultTrajCache.trajCacheMu.Lock()
-		if cached, ok := defaultTrajCache.trajCache[cid]; ok && cached.data == rawResp {
+		if cached, ok := defaultTrajCache.trajCache[cid]; ok && cached != nil && cached.data == rawResp {
 			cached.parsedSig = sig
 			cached.parsed = &stored
+		} else if stitchedKey != "" {
+			if cached, ok := defaultTrajCache.trajCache[stitchedKey]; ok && cached != nil && cached.data == rawResp {
+				cached.parsedSig = sig
+				cached.parsed = &stored
+			}
 		}
 		defaultTrajCache.trajCacheMu.Unlock()
 	}
@@ -994,6 +1217,61 @@ func (p *Proxy) FetchRawCascadeSummariesWithMaxAge(maxAge time.Duration) (map[st
 
 	filterDeletedZombieSummaries(summaries)
 
+	runningSubagents := make(map[string]bool)
+	// Pre-pass: fold stitched continuation child cascades into their visible root before subagent
+	// lineage resolution so watcher/APNs/Dynamic Island see accurate running state, stepCount,
+	// lastModifiedTime, and promoted root entries even when rootID is absent from upstream.
+	var stitchedChildIDs []string
+	for id := range summaries {
+		if IsStitchedChildCascade(id) {
+			stitchedChildIDs = append(stitchedChildIDs, id)
+		}
+	}
+	for _, id := range stitchedChildIDs {
+		s := summaries[id]
+		rootID := ResolveVisibleRootCascadeID(id)
+		if rootID != "" && rootID != id && !IsDeletedCascade(rootID) && s != nil {
+			if status, _ := s["status"].(string); status == "CASCADE_RUN_STATUS_RUNNING" {
+				runningSubagents[rootID] = true
+			}
+			if rootSum, exists := summaries[rootID]; exists && rootSum != nil {
+				if sc, ok := s["stepCount"].(float64); ok && sc > 0 {
+					rootSC, _ := rootSum["stepCount"].(float64)
+					rootSum["stepCount"] = rootSC + sc
+				}
+				if childMod, ok := s["lastModifiedTime"].(string); ok && childMod != "" {
+					if childT, err := parseTime(childMod); err == nil && !childT.IsZero() {
+						rootMod, _ := rootSum["lastModifiedTime"].(string)
+						rootT, rErr := parseTime(rootMod)
+						if rErr != nil || rootT.IsZero() || childT.After(rootT) {
+							rootSum["lastModifiedTime"] = childMod
+						}
+					}
+				}
+			} else {
+				promoted := make(map[string]interface{}, len(s))
+				for k, v := range s {
+					promoted[k] = v
+				}
+				if rootTitle := readAnnotationTitle(rootID); rootTitle != "" {
+					promoted["summary"] = rootTitle
+					if ann, ok := promoted["annotations"].(map[string]interface{}); ok && ann != nil {
+						annCopy := make(map[string]interface{}, len(ann))
+						for k, v := range ann {
+							annCopy[k] = v
+						}
+						annCopy["title"] = rootTitle
+						promoted["annotations"] = annCopy
+					} else {
+						promoted["annotations"] = map[string]interface{}{"title": rootTitle}
+					}
+				}
+				summaries[rootID] = promoted
+			}
+		}
+		delete(summaries, id)
+	}
+
 	subagentIDs := make(map[string]bool)
 	subagentParents := make(map[string]string)
 	subagentRoots := make(map[string]string)
@@ -1019,22 +1297,23 @@ func (p *Proxy) FetchRawCascadeSummariesWithMaxAge(maxAge time.Duration) (map[st
 				break
 			}
 			if !subagentIDs[next] {
-				if _, exists := summaries[next]; exists && !IsDeletedCascade(next) {
-					return next
+				vis := ResolveVisibleRootCascadeID(next)
+				if _, exists := summaries[vis]; exists && !IsDeletedCascade(vis) {
+					return vis
 				}
 				break
 			}
 			cur = next
 		}
 		if root := subagentRoots[id]; root != "" && !subagentIDs[root] {
-			if _, exists := summaries[root]; exists && !IsDeletedCascade(root) {
-				return root
+			vis := ResolveVisibleRootCascadeID(root)
+			if _, exists := summaries[vis]; exists && !IsDeletedCascade(vis) {
+				return vis
 			}
 		}
 		return ""
 	}
 
-	runningSubagents := make(map[string]bool)
 	// Filter out internal subagent sessions while tracking parents of actively running subagents
 	for id, s := range summaries {
 		if IsDeletedCascade(id) {
@@ -1226,6 +1505,7 @@ func (p *Proxy) fetchUpstreamGeneratorMetadata(cascadeID string, port int, token
 	if port <= 0 || cascadeID == "" {
 		return nil
 	}
+	cascadeID = ResolveActiveCascadeID(cascadeID)
 
 	reqOffset := 0
 	var prevItem *ContextMeterItem

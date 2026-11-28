@@ -308,8 +308,12 @@ func (p *Proxy) handleGetCascadeTrajectoryRPC(w http.ResponseWriter, r *http.Req
 	// For running cascades use a short 300ms maxAge so the desktop stays responsive;
 	// for idle cascades 15s is fine since the content is static.
 	maxAge := 300 * time.Millisecond
+	activeID := ResolveActiveCascadeID(cascadeID)
+	if activeID == "" {
+		activeID = cascadeID
+	}
 	defaultTrajCache.trajCacheMu.RLock()
-	if cached, ok := defaultTrajCache.trajCache[cascadeID]; ok && cached != nil && cached.port == port && cached.data != nil {
+	if cached, ok := defaultTrajCache.trajCache[activeID]; ok && cached != nil && cached.port == port && cached.data != nil {
 		if cached.data.Status != "" && cached.data.Status != "CASCADE_RUN_STATUS_RUNNING" {
 			maxAge = 15 * time.Second
 		}
@@ -335,26 +339,33 @@ func (p *Proxy) handleGetCascadeTrajectoryRPC(w http.ResponseWriter, r *http.Req
 	}
 
 	var respBytes []byte
-	defaultTrajCache.trajCacheMu.RLock()
-	if cached, ok := defaultTrajCache.trajCache[cascadeID]; ok && cached != nil && cached.data == rawResp && len(cached.rawJSON) > 0 {
-		respBytes = cached.rawJSON
+	isStitched := len(GetStitchChainSegments(cascadeID)) > 1
+	if !isStitched {
+		defaultTrajCache.trajCacheMu.RLock()
+		if cached, ok := defaultTrajCache.trajCache[cascadeID]; ok && cached != nil && cached.data == rawResp && len(cached.rawJSON) > 0 {
+			respBytes = cached.rawJSON
+		}
+		defaultTrajCache.trajCacheMu.RUnlock()
 	}
-	defaultTrajCache.trajCacheMu.RUnlock()
 
 	if len(respBytes) == 0 {
-		// Large trajectories (> maxRawTrajectoryCacheBytes) do not retain rawJSON in memory.
+		// Large unstitched trajectories (> maxRawTrajectoryCacheBytes) do not retain rawJSON in memory.
 		// Forward directly to upstream when activeProxy is available so desktop clients preserve
 		// 100% of unknown proto fields without re-marshaling tens of megabytes in Go.
-		p.mu.RLock()
-		rp := p.activeProxy
-		p.mu.RUnlock()
-		if rp != nil {
-			fwdReq := r.Clone(r.Context())
-			fwdReq.URL.Path = "/exa.language_server_pb.LanguageServerService/GetCascadeTrajectory"
-			fwdReq.Body = io.NopCloser(bytes.NewReader(bodyBytes))
-			fwdReq.ContentLength = int64(len(bodyBytes))
-			rp.ServeHTTP(w, fwdReq)
-			return
+		// For stitched conversations we must marshal the combined rawResp rather than forwarding
+		// the root segment ID raw to upstream.
+		if !isStitched {
+			p.mu.RLock()
+			rp := p.activeProxy
+			p.mu.RUnlock()
+			if rp != nil {
+				fwdReq := r.Clone(r.Context())
+				fwdReq.URL.Path = "/exa.language_server_pb.LanguageServerService/GetCascadeTrajectory"
+				fwdReq.Body = io.NopCloser(bytes.NewReader(bodyBytes))
+				fwdReq.ContentLength = int64(len(bodyBytes))
+				rp.ServeHTTP(w, fwdReq)
+				return
+			}
 		}
 		var encErr error
 		respBytes, encErr = json.Marshal(rawResp)
@@ -391,14 +402,35 @@ func (p *Proxy) handleCancelCascadeInvocation(w http.ResponseWriter, r *http.Req
 				targetID = strings.TrimSpace(cid)
 			}
 		}
+		if targetID != "" {
+			activeID := ResolveActiveCascadeID(targetID)
+			if activeID != "" && activeID != targetID {
+				if _, has := rawMap["cascadeId"]; has {
+					rawMap["cascadeId"] = activeID
+				}
+				if _, has := rawMap["conversationId"]; has {
+					rawMap["conversationId"] = activeID
+				}
+				if patched, err := json.Marshal(rawMap); err == nil {
+					bodyBytes = patched
+				}
+			}
+		}
 		// Antigravity 2.30+ supports killBackgroundTasks on CancelCascadeInvocation.
 		// Default to true when the caller did not specify it, unless the session has a standing daemon (IsDaemon=true).
 		if strings.HasSuffix(reqPath, "/CancelCascadeInvocation") {
 			if _, hasKill := rawMap["killBackgroundTasks"]; !hasKill {
 				hasDaemon := false
 				if targetID != "" {
+					daemonLookupID := ResolveActiveCascadeID(targetID)
+					if daemonLookupID == "" {
+						daemonLookupID = targetID
+					}
 					defaultTrajCache.trajCacheMu.RLock()
-					entry := defaultTrajCache.trajCache[targetID]
+					entry := defaultTrajCache.trajCache[daemonLookupID]
+					if entry == nil && daemonLookupID != targetID {
+						entry = defaultTrajCache.trajCache[targetID]
+					}
 					defaultTrajCache.trajCacheMu.RUnlock()
 					if entry != nil && entry.data != nil {
 						for _, t := range buildRunningTasks(entry.data.Trajectory.Steps) {
@@ -641,14 +673,11 @@ func (p *Proxy) handleGetAllCascadeTrajectories(w http.ResponseWriter, r *http.R
 	// on "unlinkat brain/<id>: directory not empty" after already removing conversations/<id>.db).
 	filterDeletedZombieSummaries(summaries)
 
-	// Snapshot raw upstream statuses, modification times, and subagent lineage before filtering
-	// so multi-level subagent chains and swarm members propagate accurately up to their visible
-	// root conversation, while Step 1 cache freshness checks still compare against raw values.
+	// Snapshot raw upstream statuses and modification times first.
 	rawStatuses := make(map[string]string, len(summaries))
 	rawModTimes := make(map[string]time.Time, len(summaries))
-	subagentIDs := make(map[string]bool)
-	subagentParents := make(map[string]string)
-	subagentRoots := make(map[string]string)
+	runningSubagentParents := make(map[string]bool)
+	subagentLatestModTime := make(map[string]time.Time)
 	for id, s := range summaries {
 		if s == nil {
 			continue
@@ -660,6 +689,77 @@ func (p *Proxy) handleGetAllCascadeTrajectories(w http.ResponseWriter, r *http.R
 			if t, err := parseTime(modStr); err == nil {
 				rawModTimes[id] = t
 			}
+		}
+	}
+
+	// Pre-pass: fold internal stitched continuation child cascades into their visible root
+	// BEFORE building subagent lineage or running the main enrichment loop. This guarantees
+	// deterministic enrichment (title, workspace, archived/starred) even when rootID was absent
+	// from upstream and synthesized/promoted from an active child, and lets subagents spawned
+	// under a stitched child resolve cleanly to rootID.
+	var stitchedChildIDs []string
+	for id := range summaries {
+		if IsStitchedChildCascade(id) {
+			stitchedChildIDs = append(stitchedChildIDs, id)
+		}
+	}
+	for _, id := range stitchedChildIDs {
+		s := summaries[id]
+		rootID := ResolveVisibleRootCascadeID(id)
+		if rootID != "" && rootID != id && !IsDeletedCascade(rootID) && s != nil {
+			status, _ := s["status"].(string)
+			if status == "CASCADE_RUN_STATUS_RUNNING" {
+				runningSubagentParents[rootID] = true
+			}
+			if modT, ok := rawModTimes[id]; ok && !modT.IsZero() {
+				if prev, exists := subagentLatestModTime[rootID]; !exists || modT.After(prev) {
+					subagentLatestModTime[rootID] = modT
+				}
+			}
+			if rootSum, exists := summaries[rootID]; exists && rootSum != nil {
+				if sc, ok := s["stepCount"].(float64); ok && sc > 0 {
+					rootSC, _ := rootSum["stepCount"].(float64)
+					rootSum["stepCount"] = rootSC + sc
+				}
+			} else {
+				// Root was not returned by upstream (e.g. sealed historical segment skipped from
+				// eager LoadTrajectory on the new account). Synthesize a root summary entry from
+				// the active child so the stitched conversation never vanishes from the sidebar.
+				promoted := make(map[string]interface{}, len(s))
+				for k, v := range s {
+					promoted[k] = v
+				}
+				if rootTitle := readAnnotationTitle(rootID); rootTitle != "" {
+					promoted["summary"] = rootTitle
+					if ann, ok := promoted["annotations"].(map[string]interface{}); ok && ann != nil {
+						annCopy := make(map[string]interface{}, len(ann))
+						for k, v := range ann {
+							annCopy[k] = v
+						}
+						annCopy["title"] = rootTitle
+						promoted["annotations"] = annCopy
+					} else {
+						promoted["annotations"] = map[string]interface{}{"title": rootTitle}
+					}
+				}
+				summaries[rootID] = promoted
+				if st, ok := rawStatuses[id]; ok && rawStatuses[rootID] == "" {
+					rawStatuses[rootID] = st
+				}
+				if modT, ok := rawModTimes[id]; ok && !modT.IsZero() {
+					rawModTimes[rootID] = modT
+				}
+			}
+		}
+		delete(summaries, id)
+	}
+
+	subagentIDs := make(map[string]bool)
+	subagentParents := make(map[string]string)
+	subagentRoots := make(map[string]string)
+	for id, s := range summaries {
+		if s == nil {
+			continue
 		}
 		if isSubagentTrajectoryMap(s, id) {
 			subagentIDs[id] = true
@@ -679,23 +779,23 @@ func (p *Proxy) handleGetAllCascadeTrajectories(w http.ResponseWriter, r *http.R
 				break
 			}
 			if !subagentIDs[next] {
-				if _, exists := summaries[next]; exists && !IsDeletedCascade(next) {
-					return next
+				vis := ResolveVisibleRootCascadeID(next)
+				if _, exists := summaries[vis]; exists && !IsDeletedCascade(vis) {
+					return vis
 				}
 				break
 			}
 			cur = next
 		}
 		if root := subagentRoots[id]; root != "" && !subagentIDs[root] {
-			if _, exists := summaries[root]; exists && !IsDeletedCascade(root) {
-				return root
+			vis := ResolveVisibleRootCascadeID(root)
+			if _, exists := summaries[vis]; exists && !IsDeletedCascade(vis) {
+				return vis
 			}
 		}
 		return ""
 	}
 
-	runningSubagentParents := make(map[string]bool)
-	subagentLatestModTime := make(map[string]time.Time)
 	sidecarProjectIDs := fetchSidecarProjectIDs()
 	resolveWorkspace := p.BuildWorkspaceResolver()
 	var (

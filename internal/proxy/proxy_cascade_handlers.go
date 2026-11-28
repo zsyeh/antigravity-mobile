@@ -258,6 +258,28 @@ func (p *Proxy) handleSendUserCascadeMessage(w http.ResponseWriter, r *http.Requ
 			}
 		}
 
+		// Account-switch compact handover & transparent virtual cascade stitching:
+		// Route to the active continuation leaf cascade, or lazily create a new continuation
+		// cascade with an offline compact summary if an account switch occurred.
+		activeTargetID, rolledOver, handoverErr := p.EnsureCascadeTargetForSend(r.Context(), cascadeID, rawMap, port, token)
+		if handoverErr != nil {
+			slog.Warn("[Stitch] Aborting SendUserCascadeMessage to avoid cross-account fallback",
+				"cascadeId", shortCascadeID(cascadeID), "err", handoverErr)
+			w.Header().Set("Content-Type", "application/json")
+			w.WriteHeader(http.StatusServiceUnavailable)
+			_ = json.NewEncoder(w).Encode(map[string]interface{}{
+				"code":    "unavailable",
+				"message": "Account switch handover could not start a new session yet; please retry sending.",
+			})
+			return
+		}
+		targetRewritten := false
+		if activeTargetID != "" && activeTargetID != cascadeID {
+			rawMap["cascadeId"] = activeTargetID
+			cascadeID = activeTargetID
+			targetRewritten = true
+		}
+
 		targetModel := strings.TrimSpace(r.Header.Get("X-Antigravity-Model"))
 		if targetModel == "" {
 			targetModel = strings.TrimSpace(r.Header.Get("X-Model"))
@@ -274,7 +296,7 @@ func (p *Proxy) handleSendUserCascadeMessage(w http.ResponseWriter, r *http.Requ
 		_, hasModel := rawMap["model"]
 		_, hasCfgRaw := rawMap["cascadeConfigRaw"]
 		_, hasText := rawMap["text"]
-		needsModification := targetModel != "" || hasModel || hasCfgRaw || hasText || attachmentsApplied || slashApplied || clientIDApplied || tagApplied || imagesDropped
+		needsModification := targetModel != "" || hasModel || hasCfgRaw || hasText || attachmentsApplied || slashApplied || clientIDApplied || tagApplied || imagesDropped || rolledOver || targetRewritten
 
 		if !needsModification {
 			// No changes required — forward original bytes as-is.
@@ -437,6 +459,11 @@ func (p *Proxy) handleSendUserCascadeMessage(w http.ResponseWriter, r *http.Requ
 		MarkCascadeMutated(cascadeID, 4*time.Second)
 		ClearPendingMessagesCache(cascadeID)
 		p.notifyStreamTouch(cascadeID)
+		if rootID := ResolveVisibleRootCascadeID(cascadeID); rootID != "" && rootID != cascadeID {
+			ClearProceedDismissed(rootID)
+			ClearPendingMessagesCache(rootID)
+			p.notifyStreamTouch(rootID)
+		}
 	}
 	if rw.statusCode >= 200 && rw.statusCode < 300 {
 		// Ensure ConnectRPC empty responses always return valid JSON "{}"
@@ -615,7 +642,22 @@ func (p *Proxy) handleStartCascadeProxy(w http.ResponseWriter, r *http.Request, 
 	r.Header.Set("Content-Length", strconv.Itoa(len(bodyBytes)))
 	r.URL.Path = reqPath
 
-	rp.ServeHTTP(w, r)
+	rec := newBufferedResponseWriter()
+	defer rec.release()
+	rp.ServeHTTP(rec, r)
+	if rec.statusCode >= 200 && rec.statusCode < 300 {
+		var started struct {
+			CascadeID string `json:"cascadeId"`
+		}
+		if json.Unmarshal(rec.body.Bytes(), &started) == nil && strings.TrimSpace(started.CascadeID) != "" {
+			RecordCascadeCreatedAtCurrentEpoch(started.CascadeID)
+		}
+	}
+	for k, v := range rec.header {
+		w.Header()[k] = v
+	}
+	w.WriteHeader(rec.statusCode)
+	w.Write(rec.body.Bytes())
 }
 
 func isBrainDirNotEmptyDeleteError(respBody []byte, cascadeID string) bool {
@@ -646,10 +688,17 @@ func (p *Proxy) handleDeleteCascadeTrajectory(w http.ResponseWriter, r *http.Req
 	isSafeCascadeID := cascadeIDRe.MatchString(reqData.CascadeID)
 
 	// S3 fix: only set the in-memory tombstone pre-emptively (so stream/list filters
-	// hide the cascade immediately). File deletion is deferred to the success branch
-	// below — doing it here would permanently destroy local files if upstream rejects.
+	// hide the cascade immediately). Removing the stitch chain and local files is deferred
+	// to the success branch below — doing either here would break/decouple stitched segments
+	// or destroy local files if upstream rejects the delete.
+	stitchedIDs := GetStitchChainSegmentIDs(reqData.CascadeID)
 	if isSafeCascadeID {
 		RecordDeletedCascade(reqData.CascadeID)
+		for _, sid := range stitchedIDs {
+			if cascadeIDRe.MatchString(sid) {
+				RecordDeletedCascade(sid)
+			}
+		}
 	}
 
 	fwdReq := r.Clone(r.Context())
@@ -686,22 +735,53 @@ func (p *Proxy) handleDeleteCascadeTrajectory(w http.ResponseWriter, r *http.Req
 
 	if rec.statusCode >= 200 && rec.statusCode < 300 {
 		if isSafeCascadeID {
+			if removed := RemoveStitchChain(reqData.CascadeID); len(removed) > 0 {
+				seen := make(map[string]bool, len(stitchedIDs)+len(removed))
+				for _, id := range stitchedIDs {
+					seen[id] = true
+				}
+				for _, id := range removed {
+					if !seen[id] {
+						stitchedIDs = append(stitchedIDs, id)
+						seen[id] = true
+					}
+				}
+			}
 			RecordDeletedCascade(reqData.CascadeID)
 			ClearTrajectoryCache(reqData.CascadeID)
+			ClearStitchedSegmentCaches(reqData.CascadeID, stitchedIDs)
 			p.notifySideQuestionDeleted(reqData.CascadeID)
-			// Clean up local files only after upstream confirms deletion.
-			cockpit.ArchiveConversationTokens(reqData.CascadeID)
-			for _, agDir := range antigravityHomeCandidates() {
-				annPath := filepath.Join(agDir, "annotations", reqData.CascadeID+".pbtxt")
-				_ = os.Remove(annPath)
+			allToClean := []string{reqData.CascadeID}
+			for _, sid := range stitchedIDs {
+				if sid != "" && sid != reqData.CascadeID && cascadeIDRe.MatchString(sid) {
+					allToClean = append(allToClean, sid)
+					RecordDeletedCascade(sid)
+					childBody, childStatus, _ := p.callUpstreamRPC(r.Context(), "DeleteCascadeTrajectory", map[string]interface{}{"cascadeId": sid})
+					if childStatus >= 500 && isBrainDirNotEmptyDeleteError(childBody, sid) {
+						if brainDir := resolveAntigravitySubPath("brain", sid); brainDir != "" {
+							if rmErr := os.RemoveAll(brainDir); rmErr == nil {
+								_, _, _ = p.callUpstreamRPC(r.Context(), "DeleteCascadeTrajectory", map[string]interface{}{"cascadeId": sid})
+							}
+						}
+					}
+				}
+			}
+			// Clean up local files and sealed-segment disk snapshots only after upstream confirms deletion.
+			removeSealedSegmentDiskCaches(allToClean)
+			for _, cid := range allToClean {
+				cockpit.ArchiveConversationTokens(cid)
+				for _, agDir := range antigravityHomeCandidates() {
+					annPath := filepath.Join(agDir, "annotations", cid+".pbtxt")
+					_ = os.Remove(annPath)
 
-				convDir := filepath.Join(agDir, "conversations")
-				_ = os.Remove(filepath.Join(convDir, reqData.CascadeID+".db"))
-				_ = os.Remove(filepath.Join(convDir, reqData.CascadeID+".db-wal"))
-				_ = os.Remove(filepath.Join(convDir, reqData.CascadeID+".db-shm"))
+					convDir := filepath.Join(agDir, "conversations")
+					_ = os.Remove(filepath.Join(convDir, cid+".db"))
+					_ = os.Remove(filepath.Join(convDir, cid+".db-wal"))
+					_ = os.Remove(filepath.Join(convDir, cid+".db-shm"))
 
-				brainDir := filepath.Join(agDir, "brain", reqData.CascadeID)
-				_ = os.RemoveAll(brainDir)
+					brainDir := filepath.Join(agDir, "brain", cid)
+					_ = os.RemoveAll(brainDir)
+				}
 			}
 			slog.Info(fmt.Sprintf("[Proxy] 🗑️ 删除会话: %s", shortCascadeID(reqData.CascadeID)))
 		}
@@ -709,6 +789,11 @@ func (p *Proxy) handleDeleteCascadeTrajectory(w http.ResponseWriter, r *http.Req
 		// Upstream explicitly rejected deletion; release the tombstone so the cascade reappears.
 		if isSafeCascadeID {
 			RemoveDeletedCascadeTombstone(reqData.CascadeID)
+			for _, sid := range stitchedIDs {
+				if cascadeIDRe.MatchString(sid) {
+					RemoveDeletedCascadeTombstone(sid)
+				}
+			}
 		}
 	}
 
@@ -734,17 +819,40 @@ func (p *Proxy) handleDeleteAgentMessage(w http.ResponseWriter, r *http.Request,
 	_ = json.Unmarshal(bodyBytes, &reqData)
 
 	cascadeID := reqData.Recipient
+	activeCascadeID := ResolveActiveCascadeID(cascadeID)
+	if activeCascadeID == "" {
+		activeCascadeID = cascadeID
+	}
 	messageID := reqData.MessageID
+
+	if activeCascadeID != cascadeID {
+		var rawMap map[string]interface{}
+		if json.Unmarshal(bodyBytes, &rawMap) == nil && rawMap != nil {
+			rawMap["recipient"] = activeCascadeID
+			if patched, err := json.Marshal(rawMap); err == nil {
+				bodyBytes = patched
+			}
+		}
+	}
 
 	if messageID != "" {
 		RecordDeletedMessage(cascadeID, messageID)
 		RemovePendingMessageFromCache(cascadeID, messageID)
+		if activeCascadeID != cascadeID {
+			RecordDeletedMessage(activeCascadeID, messageID)
+			RemovePendingMessageFromCache(activeCascadeID, messageID)
+		}
 	}
 	ClearPendingMessagesCache(cascadeID)
+	if activeCascadeID != cascadeID {
+		ClearPendingMessagesCache(activeCascadeID)
+	}
 
 	fwdReq := r.Clone(r.Context())
 	fwdReq.URL.Path = reqPath
 	fwdReq.Body = io.NopCloser(bytes.NewReader(bodyBytes))
+	fwdReq.ContentLength = int64(len(bodyBytes))
+	fwdReq.Header.Set("Content-Length", strconv.Itoa(len(bodyBytes)))
 
 	rec := newBufferedResponseWriter()
 	defer rec.release()
@@ -753,11 +861,20 @@ func (p *Proxy) handleDeleteAgentMessage(w http.ResponseWriter, r *http.Request,
 	if rec.statusCode >= 200 && rec.statusCode < 300 {
 		if messageID != "" {
 			RemovePendingMessageFromCache(cascadeID, messageID)
+			if activeCascadeID != cascadeID {
+				RemovePendingMessageFromCache(activeCascadeID, messageID)
+			}
 		}
 		ClearPendingMessagesCache(cascadeID)
+		if activeCascadeID != cascadeID {
+			ClearPendingMessagesCache(activeCascadeID)
+		}
 	} else if rec.statusCode >= 400 {
 		if messageID != "" {
 			RemoveDeletedMessageTombstone(cascadeID, messageID)
+			if activeCascadeID != cascadeID {
+				RemoveDeletedMessageTombstone(activeCascadeID, messageID)
+			}
 		}
 	}
 
@@ -1001,9 +1118,14 @@ func (p *Proxy) HandleCascadeInteraction(w http.ResponseWriter, r *http.Request)
 		Interaction userInteractionPayload `json:"interaction"`
 	}
 
+	targetCascadeID, localStepIdx, segTrajectoryID := p.ResolveGlobalStepToSegmentWithTrajectory(r.Context(), req.CascadeID, req.StepIndex, port, token)
+	trajID := req.TrajectoryID
+	if segTrajectoryID != "" {
+		trajID = segTrajectoryID
+	}
 	interaction := userInteractionPayload{
-		TrajectoryID: req.TrajectoryID,
-		StepIndex:    req.StepIndex,
+		TrajectoryID: trajID,
+		StepIndex:    localStepIdx,
 	}
 
 	switch req.Type {
@@ -1144,7 +1266,7 @@ func (p *Proxy) HandleCascadeInteraction(w http.ResponseWriter, r *http.Request)
 	}
 
 	rpcReq := rpcRequest{
-		CascadeID:   req.CascadeID,
+		CascadeID:   targetCascadeID,
 		Interaction: interaction,
 	}
 
@@ -1187,6 +1309,9 @@ func (p *Proxy) HandleCascadeInteraction(w http.ResponseWriter, r *http.Request)
 	ClearTrajectoryCache(req.CascadeID)
 	MarkCascadeMutated(req.CascadeID, 4*time.Second)
 	p.notifyStreamTouch(req.CascadeID)
+	if rootID := ResolveVisibleRootCascadeID(req.CascadeID); rootID != "" && rootID != req.CascadeID {
+		p.notifyStreamTouch(rootID)
+	}
 
 	w.Header().Set("Content-Type", "application/json")
 	w.Write([]byte(`{"success":true}`))
@@ -1272,7 +1397,8 @@ func (p *Proxy) handleCascadeTaskStop(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
-	if err := p.CancelCascadeStep(cascadeID, stepIndex, port, token); err != nil {
+	targetCascadeID, localStepIdx := p.ResolveGlobalStepToSegment(r.Context(), cascadeID, stepIndex, port, token)
+	if err := p.CancelCascadeStep(targetCascadeID, localStepIdx, port, token); err != nil {
 		slog.Warn(fmt.Sprintf("[Proxy] CancelCascadeStep failed (cascade: %s, step: %d)", cascadeID, stepIndex), "err", err)
 		writeJSONError(w, "cancel step failed: "+err.Error(), http.StatusInternalServerError)
 		return

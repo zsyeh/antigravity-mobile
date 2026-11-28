@@ -432,16 +432,43 @@ func (tc *TrajectoryCache) bumpCascadeGenLocked(cascadeID string) {
 }
 
 // ClearTrajectoryCache invalidates cached trajectory for an updated cascade.
+// For stitched conversations, only the active leaf segment and the stitched combined cache entry
+// are invalidated so sealed historical segments (e.g. 15MB prior segments) stay cached in memory.
 func ClearTrajectoryCache(cascadeID string) {
 	if cascadeID == "" {
 		return
 	}
+	rootID := ResolveVisibleRootCascadeID(cascadeID)
+	activeID := ResolveActiveCascadeID(rootID)
+	var idsToClear []string
+	if activeID != "" && activeID != rootID {
+		// Stitched conversation: clear active leaf + stitched combined cache key,
+		// and cascadeID itself if it is not a sealed historical segment.
+		idsToClear = append(idsToClear, activeID, stitchedTrajectoryCacheKey(rootID))
+		if cascadeID != rootID && cascadeID != activeID {
+			idsToClear = append(idsToClear, cascadeID)
+		}
+	} else {
+		idsToClear = append(idsToClear, cascadeID)
+		if rootID != "" {
+			idsToClear = append(idsToClear, stitchedTrajectoryCacheKey(rootID))
+		}
+	}
 	defaultTrajCache.trajCacheMu.Lock()
-	delete(defaultTrajCache.trajCache, cascadeID)
-	defaultTrajCache.bumpCascadeGenLocked(cascadeID)
+	for _, id := range idsToClear {
+		if id == "" {
+			continue
+		}
+		delete(defaultTrajCache.trajCache, id)
+		defaultTrajCache.bumpCascadeGenLocked(id)
+	}
 	defaultTrajCache.trajCacheMu.Unlock()
 	// Callers arriving after the invalidation must not join a fetch that may predate it.
-	trajFlights.forget(cascadeID)
+	for _, id := range idsToClear {
+		if id != "" {
+			trajFlights.forget(id)
+		}
+	}
 
 	defaultTrajCache.cascadeTitlesMu.Lock()
 	delete(defaultTrajCache.cascadeTitles, cascadeID)
@@ -451,6 +478,9 @@ func ClearTrajectoryCache(cascadeID string) {
 
 	defaultTrajCache.loadedCascadesMu.Lock()
 	delete(defaultTrajCache.loadedCascades, cascadeID)
+	if activeID != "" {
+		delete(defaultTrajCache.loadedCascades, activeID)
+	}
 	defaultTrajCache.loadedCascadesMu.Unlock()
 
 	defaultTrajCache.annotationTitleCacheMu.Lock()
@@ -462,12 +492,48 @@ func ClearTrajectoryCache(cascadeID string) {
 	InvalidateCascadeValidCache(cascadeID)
 }
 
+// ClearStitchedSegmentCaches purges all cached entries for a deleted stitched chain.
+func ClearStitchedSegmentCaches(rootID string, segmentIDs []string) {
+	defaultTrajCache.trajCacheMu.Lock()
+	if rootID != "" {
+		delete(defaultTrajCache.trajCache, rootID)
+		delete(defaultTrajCache.trajCache, stitchedTrajectoryCacheKey(rootID))
+		defaultTrajCache.bumpCascadeGenLocked(rootID)
+		defaultTrajCache.bumpCascadeGenLocked(stitchedTrajectoryCacheKey(rootID))
+	}
+	for _, sid := range segmentIDs {
+		if sid != "" {
+			delete(defaultTrajCache.trajCache, sid)
+			defaultTrajCache.bumpCascadeGenLocked(sid)
+		}
+	}
+	defaultTrajCache.trajCacheMu.Unlock()
+	if rootID != "" {
+		trajFlights.forget(rootID)
+		trajFlights.forget(stitchedTrajectoryCacheKey(rootID))
+	}
+	for _, sid := range segmentIDs {
+		if sid != "" {
+			trajFlights.forget(sid)
+		}
+	}
+}
+
 // MarkCascadeMutated marks a cascade as having just received a state-changing mutation
 // (send, revert, cancel, or user interaction) so trajectory fetches and stream polling
 // bypass idle 15s/60s TTLs and 2s idle tickers until upstream commits the new state.
 func MarkCascadeMutated(cascadeID string, window time.Duration) {
 	if cascadeID == "" || window <= 0 {
 		return
+	}
+	rootID := ResolveVisibleRootCascadeID(cascadeID)
+	activeID := ResolveActiveCascadeID(rootID)
+	ids := []string{cascadeID}
+	if rootID != "" && rootID != cascadeID {
+		ids = append(ids, rootID)
+	}
+	if activeID != "" && activeID != cascadeID && activeID != rootID {
+		ids = append(ids, activeID)
 	}
 	until := time.Now().Add(window)
 	defaultTrajCache.trajCacheMu.Lock()
@@ -482,8 +548,10 @@ func MarkCascadeMutated(cascadeID string, window time.Duration) {
 			}
 		}
 	}
-	if cur, ok := defaultTrajCache.mutatedUntil[cascadeID]; !ok || until.After(cur) {
-		defaultTrajCache.mutatedUntil[cascadeID] = until
+	for _, id := range ids {
+		if cur, ok := defaultTrajCache.mutatedUntil[id]; !ok || until.After(cur) {
+			defaultTrajCache.mutatedUntil[id] = until
+		}
 	}
 	defaultTrajCache.trajCacheMu.Unlock()
 }
