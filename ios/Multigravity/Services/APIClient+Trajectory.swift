@@ -28,6 +28,7 @@ extension APIClient {
                 case "subagent": return .subagent
                 case "workflow": return .workflow
                 case "step_plan": return .stepPlan
+                case "system_divider": return .systemDivider
                 default: return .toolBatch(count: item.toolCount ?? 1, tools: item.toolNames ?? [])
                 }
             }()
@@ -69,7 +70,11 @@ extension APIClient {
                 thinkingDuration: item.thinkingDuration,
                 thinkingBlocks: item.thinkingBlocks,
                 toolDetails: item.toolDetails,
-                isScheduledTask: item.isScheduledTask
+                isScheduledTask: item.isScheduledTask,
+                handoverAccount: item.handoverAccount,
+                handoverSummary: item.handoverSummary,
+                codexHandoverTurns: item.codexHandoverTurns,
+                codexHandoverSessionId: item.codexHandoverSessionId
             )
         }
 
@@ -116,7 +121,8 @@ extension APIClient {
             activePlan: decoded.activePlan,
             branchOrigin: decoded.branchOrigin,
             sideQuestions: decoded.sideQuestions,
-            isScheduledTask: decoded.isScheduledTask
+            isScheduledTask: decoded.isScheduledTask,
+            sealedBeforeStepIndex: decoded.sealedBeforeStepIndex
         )
     }
 
@@ -225,7 +231,8 @@ extension APIClient {
             activePlan: nil,
             branchOrigin: nil,
             sideQuestions: nil,
-            isScheduledTask: nil
+            isScheduledTask: nil,
+            sealedBeforeStepIndex: nil
         )
     }
     

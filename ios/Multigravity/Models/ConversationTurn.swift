@@ -525,6 +525,12 @@ public enum ConversationTurnBuilder {
         }
         
         for message in messages {
+            if message.isSystemDivider {
+                if !currentMessages.isEmpty {
+                    currentMessages.append(message)
+                }
+                continue
+            }
             if message.isUser {
                 // 如果之前已经有累积的消息，结算上一轮
                 if !currentMessages.isEmpty {

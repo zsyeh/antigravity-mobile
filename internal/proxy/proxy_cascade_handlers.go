@@ -45,6 +45,17 @@ func (p *Proxy) checkAndRecordMessageDedup(key string, ttl time.Duration) bool {
 	return false
 }
 
+func (p *Proxy) clearMessageDedup(key string) {
+	if key == "" {
+		return
+	}
+	p.msgDedupMu.Lock()
+	if p.msgDedup != nil {
+		delete(p.msgDedup, key)
+	}
+	p.msgDedupMu.Unlock()
+}
+
 func (p *Proxy) getCascadeDedup(key string, ttl time.Duration) string {
 	p.cascadeDedupMu.Lock()
 	defer p.cascadeDedupMu.Unlock()
@@ -87,6 +98,7 @@ func (p *Proxy) handleSendUserCascadeMessage(w http.ResponseWriter, r *http.Requ
 	if clientMsgID == "" {
 		clientMsgID = strings.TrimSpace(r.Header.Get("Idempotency-Key"))
 	}
+	recordedDedupKey := ""
 	if clientMsgID != "" {
 		dedupKey := "client_msg:" + clientMsgID
 		if p.checkAndRecordMessageDedup(dedupKey, 60*time.Second) {
@@ -97,6 +109,7 @@ func (p *Proxy) handleSendUserCascadeMessage(w http.ResponseWriter, r *http.Requ
 			w.Write([]byte("{}"))
 			return
 		}
+		recordedDedupKey = dedupKey
 	}
 
 	// P6: fast-reject oversized requests using Content-Length before reading any bytes.
@@ -135,6 +148,8 @@ func (p *Proxy) handleSendUserCascadeMessage(w http.ResponseWriter, r *http.Requ
 
 	var rawMap map[string]interface{}
 	cascadeID := ""
+	rolledOverRootID := ""
+	rolledOverChildID := ""
 	if err := json.Unmarshal(bodyBytes, &rawMap); err == nil {
 		cascadeID, _ = rawMap["cascadeId"].(string)
 		if strings.TrimSpace(cascadeID) == "" {
@@ -256,13 +271,16 @@ func (p *Proxy) handleSendUserCascadeMessage(w http.ResponseWriter, r *http.Requ
 				w.Write([]byte("{}"))
 				return
 			}
+			recordedDedupKey = dedupKey
 		}
 
 		// Account-switch compact handover & transparent virtual cascade stitching:
 		// Route to the active continuation leaf cascade, or lazily create a new continuation
 		// cascade with an offline compact summary if an account switch occurred.
+		origClientCascadeID := cascadeID
 		activeTargetID, rolledOver, handoverErr := p.EnsureCascadeTargetForSend(r.Context(), cascadeID, rawMap, port, token)
 		if handoverErr != nil {
+			p.clearMessageDedup(recordedDedupKey)
 			slog.Warn("[Stitch] Aborting SendUserCascadeMessage to avoid cross-account fallback",
 				"cascadeId", shortCascadeID(cascadeID), "err", handoverErr)
 			w.Header().Set("Content-Type", "application/json")
@@ -272,6 +290,10 @@ func (p *Proxy) handleSendUserCascadeMessage(w http.ResponseWriter, r *http.Requ
 				"message": "Account switch handover could not start a new session yet; please retry sending.",
 			})
 			return
+		}
+		if rolledOver && activeTargetID != "" {
+			rolledOverRootID = ResolveVisibleRootCascadeID(origClientCascadeID)
+			rolledOverChildID = activeTargetID
 		}
 		targetRewritten := false
 		if activeTargetID != "" && activeTargetID != cascadeID {
@@ -479,6 +501,10 @@ func (p *Proxy) handleSendUserCascadeMessage(w http.ResponseWriter, r *http.Requ
 			slog.Info("[Proxy] SendUserCascadeMessage upstream success", "status", rw.statusCode, "bodyLen", len(respBody))
 		}
 	} else {
+		p.clearMessageDedup(recordedDedupKey)
+		if rolledOverChildID != "" {
+			RollbackPendingHandoverSegment(rolledOverRootID, rolledOverChildID)
+		}
 		w.WriteHeader(rw.statusCode)
 		w.Write(respBody)
 		slog.Warn("⚠️  [Proxy] SendUserCascadeMessage upstream error", "status", rw.statusCode, "body", string(respBody))
@@ -733,40 +759,57 @@ func (p *Proxy) handleDeleteCascadeTrajectory(w http.ResponseWriter, r *http.Req
 		}
 	}
 
-	if rec.statusCode >= 200 && rec.statusCode < 300 {
+	// For stitched conversations whose rootID belongs to a prior account and is unloaded in the current
+	// language_server, upstream DeleteCascadeTrajectory(rootID) may return 4xx/5xx while the active child
+	// segments still live in the current account. Attempt child deletion first and treat the delete as
+	// successful if any child segment succeeded or rootID itself succeeded.
+	rootOK := rec.statusCode >= 200 && rec.statusCode < 300
+	anyChildDeleted := false
+	allToClean := []string{reqData.CascadeID}
+	if isSafeCascadeID && len(stitchedIDs) > 0 {
+		for _, sid := range stitchedIDs {
+			if sid != "" && sid != reqData.CascadeID && cascadeIDRe.MatchString(sid) {
+				allToClean = append(allToClean, sid)
+				childBody, childStatus, childErr := p.callUpstreamRPC(r.Context(), "DeleteCascadeTrajectory", map[string]interface{}{"cascadeId": sid})
+				if childStatus >= 500 && isBrainDirNotEmptyDeleteError(childBody, sid) {
+					if brainDir := resolveAntigravitySubPath("brain", sid); brainDir != "" {
+						if rmErr := os.RemoveAll(brainDir); rmErr == nil {
+							_, childStatus, childErr = p.callUpstreamRPC(r.Context(), "DeleteCascadeTrajectory", map[string]interface{}{"cascadeId": sid})
+						}
+					}
+				}
+				if childErr == nil && childStatus >= 200 && childStatus < 300 {
+					anyChildDeleted = true
+				}
+			}
+		}
+	}
+
+	if rootOK || anyChildDeleted {
 		if isSafeCascadeID {
 			if removed := RemoveStitchChain(reqData.CascadeID); len(removed) > 0 {
-				seen := make(map[string]bool, len(stitchedIDs)+len(removed))
-				for _, id := range stitchedIDs {
+				seen := make(map[string]bool, len(allToClean)+len(removed))
+				for _, id := range allToClean {
 					seen[id] = true
 				}
 				for _, id := range removed {
 					if !seen[id] {
-						stitchedIDs = append(stitchedIDs, id)
+						allToClean = append(allToClean, id)
 						seen[id] = true
 					}
 				}
 			}
-			RecordDeletedCascade(reqData.CascadeID)
-			ClearTrajectoryCache(reqData.CascadeID)
-			ClearStitchedSegmentCaches(reqData.CascadeID, stitchedIDs)
-			p.notifySideQuestionDeleted(reqData.CascadeID)
-			allToClean := []string{reqData.CascadeID}
-			for _, sid := range stitchedIDs {
-				if sid != "" && sid != reqData.CascadeID && cascadeIDRe.MatchString(sid) {
-					allToClean = append(allToClean, sid)
-					RecordDeletedCascade(sid)
-					childBody, childStatus, _ := p.callUpstreamRPC(r.Context(), "DeleteCascadeTrajectory", map[string]interface{}{"cascadeId": sid})
-					if childStatus >= 500 && isBrainDirNotEmptyDeleteError(childBody, sid) {
-						if brainDir := resolveAntigravitySubPath("brain", sid); brainDir != "" {
-							if rmErr := os.RemoveAll(brainDir); rmErr == nil {
-								_, _, _ = p.callUpstreamRPC(r.Context(), "DeleteCascadeTrajectory", map[string]interface{}{"cascadeId": sid})
-							}
-						}
-					}
+			for _, cid := range allToClean {
+				if cid != "" && cascadeIDRe.MatchString(cid) {
+					RecordDeletedCascade(cid)
 				}
 			}
-			// Clean up local files and sealed-segment disk snapshots only after upstream confirms deletion.
+			ClearTrajectoryCache(reqData.CascadeID)
+			ClearStitchedSegmentCaches(reqData.CascadeID, allToClean)
+			p.notifySideQuestionDeleted(reqData.CascadeID)
+			// Clean up local files, folder memberships, Codex relay links, and sealed-segment snapshots.
+			_, _ = p.PruneDeletedConversationsFromFolders(allToClean)
+			_, _ = p.PruneDeletedCascadesFromCodexRelayLinks(allToClean)
 			removeSealedSegmentDiskCaches(allToClean)
 			for _, cid := range allToClean {
 				cockpit.ArchiveConversationTokens(cid)
@@ -784,6 +827,12 @@ func (p *Proxy) handleDeleteCascadeTrajectory(w http.ResponseWriter, r *http.Req
 				}
 			}
 			slog.Info(fmt.Sprintf("[Proxy] 🗑️ 删除会话: %s", shortCascadeID(reqData.CascadeID)))
+		}
+		if !rootOK {
+			w.Header().Set("Content-Type", "application/json")
+			w.WriteHeader(http.StatusOK)
+			w.Write([]byte("{}"))
+			return
 		}
 	} else if rec.statusCode >= 400 {
 		// Upstream explicitly rejected deletion; release the tombstone so the cascade reappears.
@@ -919,9 +968,19 @@ func (p *Proxy) handleUpdateConversationAnnotations(w http.ResponseWriter, r *ht
 		}
 
 		var activeIDs []string
+		seenActive := make(map[string]bool)
+		addActive := func(id string) {
+			if id != "" && !IsDeletedCascade(id) && !seenActive[id] {
+				seenActive[id] = true
+				activeIDs = append(activeIDs, id)
+			}
+		}
 		for _, cid := range allIDs {
-			if !IsDeletedCascade(cid) {
-				activeIDs = append(activeIDs, cid)
+			addActive(cid)
+			// Propagate title / pinned / archived / starred / lastUserViewTime / markedAsUnread
+			// to all segments in a stitched chain so promoted active children inherit every annotation.
+			for _, sid := range GetStitchChainSegmentIDs(cid) {
+				addActive(sid)
 			}
 		}
 		if len(activeIDs) == 0 && len(allIDs) > 0 {
@@ -930,6 +989,19 @@ func (p *Proxy) handleUpdateConversationAnnotations(w http.ResponseWriter, r *ht
 			w.WriteHeader(http.StatusOK)
 			w.Write([]byte("{}"))
 			return
+		}
+
+		// Expand forwarded cascadeIds if any requested cascade is part of a stitched chain.
+		expandedForward := len(activeIDs) > len(allIDs)
+		if expandedForward {
+			var rawAnn map[string]interface{}
+			if json.Unmarshal(bodyBytes, &rawAnn) == nil && rawAnn != nil {
+				rawAnn["cascadeIds"] = activeIDs
+				delete(rawAnn, "cascadeId")
+				if b, mErr := json.Marshal(rawAnn); mErr == nil {
+					bodyBytes = b
+				}
+			}
 		}
 
 		title := strings.TrimSpace(payload.Annotations.Title)
@@ -1018,16 +1090,40 @@ func (p *Proxy) HandleArchiveCascade(w http.ResponseWriter, r *http.Request) {
 		archived = *req.Archived
 	}
 
-	writeAnnotationArchived(cascadeID, archived)
+	targetIDs := []string{cascadeID}
+	if segs := GetStitchChainSegmentIDs(cascadeID); len(segs) > 0 {
+		seen := map[string]bool{cascadeID: true}
+		for _, sid := range segs {
+			if sid != "" && !seen[sid] {
+				seen[sid] = true
+				targetIDs = append(targetIDs, sid)
+			}
+		}
+	}
+	for _, tid := range targetIDs {
+		writeAnnotationArchived(tid, archived)
+	}
 
 	if port, _ := p.ActiveUpstream(); port > 0 {
 		ctx, cancel := context.WithTimeout(r.Context(), 5*time.Second)
 		defer cancel()
+		// When archiving a stitched cascade whose rootID belongs to an older account, target the active
+		// leaf segment if calling all IDs together fails on the unloaded root.
 		_, status, err := p.callUpstreamRPC(ctx, "UpdateConversationAnnotations", map[string]interface{}{
-			"cascadeIds":       []string{cascadeID},
+			"cascadeIds":       targetIDs,
 			"annotations":      map[string]interface{}{"archived": archived},
 			"mergeAnnotations": true,
 		})
+		if (err != nil || status >= 400) && len(targetIDs) > 1 {
+			activeLeaf := ResolveActiveCascadeID(cascadeID)
+			if activeLeaf != "" && activeLeaf != cascadeID {
+				_, status, err = p.callUpstreamRPC(ctx, "UpdateConversationAnnotations", map[string]interface{}{
+					"cascadeIds":       []string{activeLeaf},
+					"annotations":      map[string]interface{}{"archived": archived},
+					"mergeAnnotations": true,
+				})
+			}
+		}
 		if err != nil {
 			writeJSONError(w, "upstream archive failed: "+err.Error(), http.StatusBadGateway)
 			return

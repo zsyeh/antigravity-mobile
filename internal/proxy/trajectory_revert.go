@@ -78,6 +78,12 @@ func (p *Proxy) GetRevertPreview(cascadeID string, messageStepIndex int, targetI
 			if activeID != "" {
 				upstreamCascadeID = activeID
 			}
+		} else if targetIndexOverride != nil && *targetIndexOverride == 0 && messageStepIndex == 0 {
+			// Full-conversation changes fallback from step 0 on a stitched cascade targets the active leaf.
+			if activeID != "" {
+				upstreamCascadeID = activeID
+			}
+			upstreamTargetIndex = 0
 		} else {
 			segID, localIdx := p.ResolveGlobalStepToSegment(context.Background(), cascadeID, targetIndex, port, token)
 			if segID != "" && segID != activeID {

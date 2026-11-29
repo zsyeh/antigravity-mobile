@@ -103,11 +103,20 @@ public struct ConversationFolder: Identifiable, Codable, Hashable, Sendable {
 
 public struct ConversationFoldersResponse: Codable, Sendable {
     public let version: Int?
+    public let revision: Int64?
     public let updatedAt: String?
     public let folders: [ConversationFolder]
 
-    public init(version: Int? = 1, updatedAt: String? = nil, folders: [ConversationFolder] = []) {
+    public var resolvedRevision: Int64 { revision ?? 0 }
+
+    public init(
+        version: Int? = 1,
+        revision: Int64? = nil,
+        updatedAt: String? = nil,
+        folders: [ConversationFolder] = []
+    ) {
         self.version = version
+        self.revision = revision
         self.updatedAt = updatedAt
         self.folders = folders
     }
@@ -115,9 +124,109 @@ public struct ConversationFoldersResponse: Codable, Sendable {
 
 public struct ConversationFoldersUpdateRequest: Encodable, Sendable {
     public let folders: [ConversationFolder]
+    public let expectedRevision: Int64?
 
-    public init(folders: [ConversationFolder]) {
+    public init(folders: [ConversationFolder], expectedRevision: Int64? = nil) {
         self.folders = folders
+        self.expectedRevision = expectedRevision
+    }
+
+    enum CodingKeys: String, CodingKey {
+        case folders
+        case expectedRevision
+    }
+
+    public func encode(to encoder: Encoder) throws {
+        var container = encoder.container(keyedBy: CodingKeys.self)
+        try container.encode(folders, forKey: .folders)
+        if let expectedRevision, expectedRevision > 0 {
+            try container.encode(expectedRevision, forKey: .expectedRevision)
+        }
+    }
+}
+
+/// Atomic single-folder or single-conversation mutation payload for `PATCH /gateway/folders`.
+public struct ConversationFolderMutationRequest: Encodable, Sendable {
+    public let action: String
+    public let folderId: String?
+    public let conversationId: String?
+    public let conversationIds: [String]?
+    public let folder: ConversationFolder?
+    public let folderIds: [String]?
+    public let expectedRevision: Int64?
+
+    public init(
+        action: String,
+        folderId: String? = nil,
+        conversationId: String? = nil,
+        conversationIds: [String]? = nil,
+        folder: ConversationFolder? = nil,
+        folderIds: [String]? = nil,
+        expectedRevision: Int64? = nil
+    ) {
+        self.action = action
+        self.folderId = folderId
+        self.conversationId = conversationId
+        self.conversationIds = conversationIds
+        self.folder = folder
+        self.folderIds = folderIds
+        self.expectedRevision = expectedRevision
+    }
+
+    enum CodingKeys: String, CodingKey {
+        case action
+        case folderId
+        case conversationId
+        case conversationIds
+        case folder
+        case folderIds
+        case expectedRevision
+    }
+
+    public func encode(to encoder: Encoder) throws {
+        var container = encoder.container(keyedBy: CodingKeys.self)
+        try container.encode(action, forKey: .action)
+        if let folderId, !folderId.isEmpty {
+            try container.encode(folderId, forKey: .folderId)
+        }
+        if let conversationId, !conversationId.isEmpty {
+            try container.encode(conversationId, forKey: .conversationId)
+        }
+        if let conversationIds, !conversationIds.isEmpty {
+            try container.encode(conversationIds, forKey: .conversationIds)
+        }
+        if let folder {
+            try container.encode(folder, forKey: .folder)
+        }
+        if let folderIds, !folderIds.isEmpty {
+            try container.encode(folderIds, forKey: .folderIds)
+        }
+        if let expectedRevision, expectedRevision > 0 {
+            try container.encode(expectedRevision, forKey: .expectedRevision)
+        }
+    }
+}
+
+public struct ConversationFolderConflictResponse: Decodable, Sendable {
+    public let error: String?
+    public let code: String?
+    public let state: ConversationFoldersResponse?
+}
+
+public enum ConversationFolderSyncError: Error, LocalizedError, Sendable {
+    case revisionConflict(current: ConversationFoldersResponse)
+    case methodNotSupported
+    case folderNotFound
+
+    public var errorDescription: String? {
+        switch self {
+        case .revisionConflict:
+            return String(localized: "文件夹已在其他设备更新，已自动刷新最新状态")
+        case .methodNotSupported:
+            return String(localized: "当前网关不支持增量更新")
+        case .folderNotFound:
+            return String(localized: "目标文件夹不存在或已被删除")
+        }
     }
 }
 

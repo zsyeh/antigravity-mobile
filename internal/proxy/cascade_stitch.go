@@ -11,6 +11,7 @@ import (
 	"net/http"
 	"os"
 	"path/filepath"
+	"strconv"
 	"strings"
 	"sync"
 	"time"
@@ -26,6 +27,9 @@ const (
 	stitchPromptEndMarker          = "<!-- /CONTEXT_HANDOVER_SUMMARY -->"
 	legacyStitchPromptHeaderMarker = "<!-- MGY_COMPACT_HANDOVER_V1 -->"
 	legacyStitchPromptEndMarker    = "<!-- /MGY_COMPACT_HANDOVER_V1 -->"
+	codexHandoverHeaderPrefix      = "<!-- CODEX_RELAY_HANDOVER"
+	codexHandoverEndMarker         = "<!-- /CODEX_RELAY_HANDOVER -->"
+	accountSwitchDividerPrefix     = "<!-- MGY_ACCOUNT_SWITCH_DIVIDER"
 )
 
 // CascadeStitchSegment represents one stitched underlying cascade segment in a virtual conversation chain.
@@ -52,13 +56,38 @@ type cascadeStitchStore struct {
 	chainsByRoot map[string]*CascadeStitchChain
 	rootByChild  map[string]string
 	cascadeEpoch map[string]uint64
-	creatingMu   sync.Mutex
+	creatingMapMu sync.Mutex
+	creatingByRoot map[string]*sync.Mutex
 }
 
 var defaultStitchStore = &cascadeStitchStore{
-	chainsByRoot: make(map[string]*CascadeStitchChain),
-	rootByChild:  make(map[string]string),
-	cascadeEpoch: make(map[string]uint64),
+	chainsByRoot:   make(map[string]*CascadeStitchChain),
+	rootByChild:    make(map[string]string),
+	cascadeEpoch:   make(map[string]uint64),
+	creatingByRoot: make(map[string]*sync.Mutex),
+}
+
+var (
+	sealedDiskSaved   sync.Map // cascadeID -> bool (avoids os.Stat on every hot cache hit)
+	sealedDiskSaving  sync.Map // cascadeID -> bool (singleflight guard for disk writes)
+)
+
+func (s *cascadeStitchStore) lockRootCreation(rootID string) func() {
+	s.creatingMapMu.Lock()
+	if s.creatingByRoot == nil {
+		s.creatingByRoot = make(map[string]*sync.Mutex)
+	}
+	m, ok := s.creatingByRoot[rootID]
+	if !ok {
+		if len(s.creatingByRoot) > 256 {
+			s.creatingByRoot = make(map[string]*sync.Mutex)
+		}
+		m = &sync.Mutex{}
+		s.creatingByRoot[rootID] = m
+	}
+	s.creatingMapMu.Unlock()
+	m.Lock()
+	return m.Unlock
 }
 
 // ResetCascadeStitchStoreForTest resets the in-memory stitch store for isolated unit tests.
@@ -71,6 +100,10 @@ func ResetCascadeStitchStoreForTest() {
 	defaultStitchStore.rootByChild = make(map[string]string)
 	defaultStitchStore.cascadeEpoch = make(map[string]uint64)
 	defaultStitchStore.mu.Unlock()
+	sealedDiskSaved.Range(func(k, _ interface{}) bool {
+		sealedDiskSaved.Delete(k)
+		return true
+	})
 }
 
 // IsSwitchCompactHandoverEnabled reports whether account-switch compact handover stitching is enabled.
@@ -158,7 +191,8 @@ func loadSealedSegmentFromDisk(cascadeID string) *upstreamTrajectoryResp {
 }
 
 // saveSealedSegmentToDisk persists an immutable non-empty historical segment snapshot locally.
-// No-op if the snapshot already exists on disk.
+// No-op if the snapshot already exists on disk. Uses per-ID singleflight and a memory hit map
+// to avoid repeated os.Stat calls or concurrent marshaling on hot poll loops.
 func saveSealedSegmentToDisk(cascadeID string, data *upstreamTrajectoryResp) {
 	if cascadeID == "" || !cascadeIDRe.MatchString(cascadeID) || data == nil {
 		return
@@ -170,8 +204,18 @@ func saveSealedSegmentToDisk(cascadeID string, data *upstreamTrajectoryResp) {
 	if dir == "" {
 		return
 	}
+	cacheKey := dir + ":" + cascadeID
+	if _, already := sealedDiskSaved.Load(cacheKey); already {
+		return
+	}
+	if _, loaded := sealedDiskSaving.LoadOrStore(cacheKey, true); loaded {
+		return
+	}
+	defer sealedDiskSaving.Delete(cacheKey)
+
 	target := filepath.Join(dir, cascadeID+".json.gz")
 	if info, err := os.Stat(target); err == nil && info.Size() > 0 {
+		sealedDiskSaved.Store(cacheKey, true)
 		return
 	}
 	raw, err := json.Marshal(data)
@@ -197,6 +241,8 @@ func saveSealedSegmentToDisk(cascadeID string, data *upstreamTrajectoryResp) {
 	if err := os.WriteFile(tmp, buf.Bytes(), 0o600); err == nil {
 		if renameErr := os.Rename(tmp, target); renameErr != nil {
 			_ = os.Remove(tmp)
+		} else {
+			sealedDiskSaved.Store(cacheKey, true)
 		}
 	}
 }
@@ -210,8 +256,67 @@ func removeSealedSegmentDiskCaches(ids []string) {
 	for _, cid := range ids {
 		if cid != "" && cascadeIDRe.MatchString(cid) {
 			_ = os.Remove(filepath.Join(dir, cid+".json.gz"))
+			sealedDiskSaved.Delete(dir + ":" + cid)
 		}
 	}
+}
+
+// PruneOrphanStitchDiskCaches removes ~/.multigravity/stitch_cache/*.json.gz files that no longer
+// belong to any active stitch chain in cascade_stitches.json.
+func PruneOrphanStitchDiskCaches() int {
+	dir := stitchSegmentCacheDir()
+	if dir == "" {
+		return 0
+	}
+	defaultStitchStore.ensureLoaded()
+	defaultStitchStore.mu.RLock()
+	active := make(map[string]bool)
+	for rootID, ch := range defaultStitchStore.chainsByRoot {
+		active[rootID] = true
+		if ch != nil {
+			for _, seg := range ch.Segments {
+				if seg.CascadeID != "" {
+					active[seg.CascadeID] = true
+				}
+			}
+		}
+	}
+	defaultStitchStore.mu.RUnlock()
+
+	entries, err := os.ReadDir(dir)
+	if err != nil {
+		return 0
+	}
+	removed := 0
+	for _, ent := range entries {
+		if ent.IsDir() {
+			continue
+		}
+		name := ent.Name()
+		if !strings.HasSuffix(name, ".json.gz") {
+			continue
+		}
+		cid := strings.TrimSuffix(name, ".json.gz")
+		if !active[cid] {
+			if os.Remove(filepath.Join(dir, name)) == nil {
+				sealedDiskSaved.Delete(dir + ":" + cid)
+				removed++
+			}
+		}
+	}
+	return removed
+}
+
+func (s *cascadeStitchStore) ensureLoaded() {
+	s.mu.RLock()
+	if s.loaded {
+		s.mu.RUnlock()
+		return
+	}
+	s.mu.RUnlock()
+	s.mu.Lock()
+	s.ensureLoadedLocked()
+	s.mu.Unlock()
 }
 
 func (s *cascadeStitchStore) ensureLoadedLocked() {
@@ -231,6 +336,7 @@ func (s *cascadeStitchStore) ensureLoadedLocked() {
 		SwitchEpoch  uint64                         `json:"switchEpoch"`
 		LastAccount  string                         `json:"lastAccount,omitempty"`
 		ChainsByRoot map[string]*CascadeStitchChain `json:"chains"`
+		CascadeEpoch map[string]uint64              `json:"cascadeEpoch,omitempty"`
 	}
 	if json.Unmarshal(raw, &doc) != nil {
 		return
@@ -240,6 +346,11 @@ func (s *cascadeStitchStore) ensureLoadedLocked() {
 	}
 	if doc.LastAccount != "" {
 		s.lastAccount = doc.LastAccount
+	}
+	for cid, ep := range doc.CascadeEpoch {
+		if cid != "" && ep > 0 && cascadeIDRe.MatchString(cid) {
+			s.cascadeEpoch[cid] = ep
+		}
 	}
 	for rootID, ch := range doc.ChainsByRoot {
 		if ch == nil || len(ch.Segments) == 0 || !cascadeIDRe.MatchString(rootID) {
@@ -271,23 +382,45 @@ func (s *cascadeStitchStore) saveLocked() {
 	if p == "" {
 		return
 	}
-	_ = os.MkdirAll(filepath.Dir(p), 0o700)
+	if err := os.MkdirAll(filepath.Dir(p), 0o700); err != nil {
+		slog.Warn("[Stitch] Failed to create stitch state dir", "err", err)
+		return
+	}
+	// Persist current-epoch cascade ownership so unstitched conversations created on the current
+	// account do not falsely trigger compact handover after a gateway restart. Cap size to 2000.
+	persistedEpochs := make(map[string]uint64, len(s.cascadeEpoch))
+	for cid, ep := range s.cascadeEpoch {
+		if ep >= s.switchEpoch && ep > 0 && cascadeIDRe.MatchString(cid) {
+			persistedEpochs[cid] = ep
+			if len(persistedEpochs) >= 2000 {
+				break
+			}
+		}
+	}
 	doc := struct {
 		SwitchEpoch  uint64                         `json:"switchEpoch"`
 		LastAccount  string                         `json:"lastAccount,omitempty"`
 		ChainsByRoot map[string]*CascadeStitchChain `json:"chains"`
+		CascadeEpoch map[string]uint64              `json:"cascadeEpoch,omitempty"`
 	}{
 		SwitchEpoch:  s.switchEpoch,
 		LastAccount:  s.lastAccount,
 		ChainsByRoot: s.chainsByRoot,
+		CascadeEpoch: persistedEpochs,
 	}
 	raw, err := json.MarshalIndent(doc, "", "  ")
 	if err != nil {
+		slog.Warn("[Stitch] Failed to marshal stitch state", "err", err)
 		return
 	}
 	tmp := p + ".tmp"
-	if err := os.WriteFile(tmp, raw, 0o600); err == nil {
-		_ = os.Rename(tmp, p)
+	if err := os.WriteFile(tmp, raw, 0o600); err != nil {
+		slog.Warn("[Stitch] Failed to write stitch state temp file", "err", err)
+		return
+	}
+	if err := os.Rename(tmp, p); err != nil {
+		_ = os.Remove(tmp)
+		slog.Warn("[Stitch] Failed to rename stitch state file", "err", err)
 	}
 }
 
@@ -312,10 +445,10 @@ func ResolveVisibleRootCascadeID(cascadeID string) string {
 	if cascadeID == "" {
 		return ""
 	}
-	defaultStitchStore.mu.Lock()
-	defaultStitchStore.ensureLoadedLocked()
+	defaultStitchStore.ensureLoaded()
+	defaultStitchStore.mu.RLock()
 	root, ok := defaultStitchStore.rootByChild[cascadeID]
-	defaultStitchStore.mu.Unlock()
+	defaultStitchStore.mu.RUnlock()
 	if ok && root != "" {
 		return root
 	}
@@ -329,10 +462,10 @@ func IsStitchedChildCascade(cascadeID string) bool {
 	if cascadeID == "" {
 		return false
 	}
-	defaultStitchStore.mu.Lock()
-	defaultStitchStore.ensureLoadedLocked()
+	defaultStitchStore.ensureLoaded()
+	defaultStitchStore.mu.RLock()
 	_, isChild := defaultStitchStore.rootByChild[cascadeID]
-	defaultStitchStore.mu.Unlock()
+	defaultStitchStore.mu.RUnlock()
 	return isChild
 }
 
@@ -342,20 +475,20 @@ func ResolveActiveCascadeID(cascadeID string) string {
 	if cascadeID == "" {
 		return ""
 	}
-	defaultStitchStore.mu.Lock()
-	defaultStitchStore.ensureLoadedLocked()
+	defaultStitchStore.ensureLoaded()
+	defaultStitchStore.mu.RLock()
 	rootID := cascadeID
 	if r, ok := defaultStitchStore.rootByChild[cascadeID]; ok && r != "" {
 		rootID = r
 	}
 	if ch, ok := defaultStitchStore.chainsByRoot[rootID]; ok && ch != nil && len(ch.Segments) > 0 {
 		leaf := ch.Segments[len(ch.Segments)-1].CascadeID
-		defaultStitchStore.mu.Unlock()
+		defaultStitchStore.mu.RUnlock()
 		if leaf != "" {
 			return leaf
 		}
 	}
-	defaultStitchStore.mu.Unlock()
+	defaultStitchStore.mu.RUnlock()
 	return cascadeID
 }
 
@@ -366,20 +499,20 @@ func GetStitchChainSegments(cascadeID string) []CascadeStitchSegment {
 	if cascadeID == "" {
 		return nil
 	}
-	defaultStitchStore.mu.Lock()
-	defaultStitchStore.ensureLoadedLocked()
+	defaultStitchStore.ensureLoaded()
+	defaultStitchStore.mu.RLock()
 	rootID := cascadeID
 	if r, ok := defaultStitchStore.rootByChild[cascadeID]; ok && r != "" {
 		rootID = r
 	}
 	ch := defaultStitchStore.chainsByRoot[rootID]
 	if ch == nil || len(ch.Segments) <= 1 {
-		defaultStitchStore.mu.Unlock()
+		defaultStitchStore.mu.RUnlock()
 		return nil
 	}
 	out := make([]CascadeStitchSegment, len(ch.Segments))
 	copy(out, ch.Segments)
-	defaultStitchStore.mu.Unlock()
+	defaultStitchStore.mu.RUnlock()
 	return out
 }
 
@@ -407,7 +540,11 @@ func RecordCascadeCreatedAtCurrentEpoch(cascadeID string) {
 	}
 	defaultStitchStore.mu.Lock()
 	defaultStitchStore.ensureLoadedLocked()
+	prev := defaultStitchStore.cascadeEpoch[cascadeID]
 	defaultStitchStore.cascadeEpoch[cascadeID] = defaultStitchStore.switchEpoch
+	if defaultStitchStore.switchEpoch > 0 && prev != defaultStitchStore.switchEpoch {
+		defaultStitchStore.saveLocked()
+	}
 	defaultStitchStore.mu.Unlock()
 }
 
@@ -425,7 +562,10 @@ func RemoveStitchChain(cascadeID string) []string {
 	}
 	ch := defaultStitchStore.chainsByRoot[rootID]
 	if ch == nil {
-		delete(defaultStitchStore.cascadeEpoch, cascadeID)
+		if _, had := defaultStitchStore.cascadeEpoch[cascadeID]; had {
+			delete(defaultStitchStore.cascadeEpoch, cascadeID)
+			defaultStitchStore.saveLocked()
+		}
 		defaultStitchStore.mu.Unlock()
 		return nil
 	}
@@ -445,9 +585,9 @@ func RemoveStitchChain(cascadeID string) []string {
 }
 
 func (s *cascadeStitchStore) needsHandoverRollover(rootID string) (bool, string, string) {
-	s.mu.Lock()
-	defer s.mu.Unlock()
-	s.ensureLoadedLocked()
+	s.ensureLoaded()
+	s.mu.RLock()
+	defer s.mu.RUnlock()
 	if s.switchEpoch == 0 {
 		return false, rootID, ""
 	}
@@ -465,6 +605,52 @@ func (s *cascadeStitchStore) needsHandoverRollover(rootID string) (bool, string,
 		return false, activeID, s.lastAccount
 	}
 	return true, activeID, s.lastAccount
+}
+
+// RollbackPendingHandoverSegment reverts a freshly appended continuation segment if the initial
+// SendUserCascadeMessage fails, so the user's retry will still carry the offline compact summary
+// instead of sending context-less to an empty child cascade.
+func RollbackPendingHandoverSegment(rootOrChildID, childID string) {
+	rootOrChildID = strings.TrimSpace(rootOrChildID)
+	childID = strings.TrimSpace(childID)
+	if childID == "" {
+		return
+	}
+	defaultStitchStore.mu.Lock()
+	defer defaultStitchStore.mu.Unlock()
+	defaultStitchStore.ensureLoadedLocked()
+	rootID := rootOrChildID
+	if r, ok := defaultStitchStore.rootByChild[childID]; ok && r != "" {
+		rootID = r
+	} else if r, ok := defaultStitchStore.rootByChild[rootOrChildID]; ok && r != "" {
+		rootID = r
+	}
+	ch := defaultStitchStore.chainsByRoot[rootID]
+	if ch == nil || len(ch.Segments) < 2 {
+		return
+	}
+	last := ch.Segments[len(ch.Segments)-1]
+	if last.CascadeID != childID {
+		return
+	}
+	ch.Segments = ch.Segments[:len(ch.Segments)-1]
+	delete(defaultStitchStore.rootByChild, childID)
+	delete(defaultStitchStore.cascadeEpoch, childID)
+	if len(ch.Segments) <= 1 {
+		delete(defaultStitchStore.chainsByRoot, rootID)
+		delete(defaultStitchStore.cascadeEpoch, rootID)
+	} else {
+		prevLeaf := ch.Segments[len(ch.Segments)-1]
+		prevEpoch := prevLeaf.Epoch
+		if prevEpoch >= defaultStitchStore.switchEpoch && defaultStitchStore.switchEpoch > 0 {
+			prevEpoch = defaultStitchStore.switchEpoch - 1
+		}
+		defaultStitchStore.cascadeEpoch[rootID] = prevEpoch
+		defaultStitchStore.cascadeEpoch[prevLeaf.CascadeID] = prevEpoch
+	}
+	defaultStitchStore.saveLocked()
+	slog.Warn("[Stitch] Rolled back uncommitted handover segment after upstream send failure",
+		"root", shortCascadeID(rootID), "child", shortCascadeID(childID))
 }
 
 func (s *cascadeStitchStore) appendSegment(rootID, prevActiveID, newChildID, accountID string) {
@@ -529,6 +715,11 @@ func (p *Proxy) buildOfflineCompactSummaryDetailed(ctx context.Context, rootCasc
 
 	// 2. If upstream steps were unavailable, fall back to on-disk brain/<id>/.system_generated/logs/transcript.jsonl
 	if len(allSteps) == 0 {
+		if len(workspaceURIs) == 0 {
+			if localWS := lookupLocalCascadeWorkspaceURIs(ctx, rootCascadeID); len(localWS) > 0 {
+				workspaceURIs = localWS
+			}
+		}
 		if diskSummary := buildCompactSummaryFromTranscriptJSONLs(segments); diskSummary != "" {
 			return diskSummary, workspaceURIs, false
 		}
@@ -659,7 +850,13 @@ func buildCompactSummaryFromTranscriptJSONLs(segments []CascadeStitchSegment) st
 		if p == "" {
 			continue
 		}
-		raw, err := os.ReadFile(p)
+		f, err := os.Open(p)
+		if err != nil {
+			continue
+		}
+		const maxTranscriptReadBytes = 16 * 1024 * 1024
+		raw, err := io.ReadAll(io.LimitReader(f, maxTranscriptReadBytes))
+		_ = f.Close()
 		if err != nil || len(raw) == 0 {
 			continue
 		}
@@ -733,24 +930,103 @@ func WrapUserPromptWithCompactHandover(summary, userText string) string {
 	return fmt.Sprintf("%s\n%s\n%s\n\n%s", stitchPromptHeaderMarker, summary, stitchPromptEndMarker, userText)
 }
 
-// StripCompactHandoverPrefix removes the internal compact handover block from a step's user input text
-// so mobile and web clients only render the user's real prompt text.
-func StripCompactHandoverPrefix(text string) string {
+// HandoverBlockInfo holds extracted metadata from internal compact or Codex Relay handover blocks.
+type HandoverBlockInfo struct {
+	CompactSummary   string
+	CodexSummary     string
+	CodexTurns       int
+	CodexSessionID   string
+}
+
+// ExtractAndStripHandoverBlocks removes both compact-handover and Codex Relay handover marker blocks
+// while preserving any text before or after the marker block, and returns extracted metadata.
+func ExtractAndStripHandoverBlocks(text string) (string, HandoverBlockInfo) {
+	var info HandoverBlockInfo
 	for _, pair := range [][2]string{
 		{stitchPromptHeaderMarker, stitchPromptEndMarker},
 		{legacyStitchPromptHeaderMarker, legacyStitchPromptEndMarker},
 	} {
-		if !strings.Contains(text, pair[0]) {
-			continue
-		}
-		startIdx := strings.Index(text, pair[0])
-		endIdx := strings.Index(text, pair[1])
-		if startIdx >= 0 && endIdx > startIdx {
-			after := text[endIdx+len(pair[1]):]
-			text = strings.TrimLeft(after, "\r\n ")
+		for {
+			startIdx := strings.Index(text, pair[0])
+			if startIdx < 0 {
+				break
+			}
+			relEnd := strings.Index(text[startIdx+len(pair[0]):], pair[1])
+			if relEnd < 0 {
+				break
+			}
+			endIdx := startIdx + len(pair[0]) + relEnd
+			inner := strings.TrimSpace(text[startIdx+len(pair[0]) : endIdx])
+			if inner != "" && info.CompactSummary == "" {
+				info.CompactSummary = inner
+			}
+			before := strings.TrimRight(text[:startIdx], "\r\n ")
+			after := strings.TrimLeft(text[endIdx+len(pair[1]):], "\r\n ")
+			if before != "" && after != "" {
+				text = before + "\n\n" + after
+			} else if before != "" {
+				text = before
+			} else {
+				text = after
+			}
 		}
 	}
-	return text
+	// Strip <!-- CODEX_RELAY_HANDOVER ... --> ... <!-- /CODEX_RELAY_HANDOVER -->
+	for {
+		startIdx := strings.Index(text, codexHandoverHeaderPrefix)
+		if startIdx < 0 {
+			break
+		}
+		headerCloseRel := strings.Index(text[startIdx:], "-->")
+		if headerCloseRel < 0 {
+			break
+		}
+		headerEnd := startIdx + headerCloseRel + 3
+		headerTag := text[startIdx:headerEnd]
+		relEnd := strings.Index(text[headerEnd:], codexHandoverEndMarker)
+		if relEnd < 0 {
+			break
+		}
+		endIdx := headerEnd + relEnd
+		inner := strings.TrimSpace(text[headerEnd:endIdx])
+		if inner != "" && info.CodexSummary == "" {
+			info.CodexSummary = inner
+		}
+		for _, tok := range strings.Fields(headerTag) {
+			if strings.HasPrefix(tok, "turns=") {
+				if n, err := strconv.Atoi(strings.TrimPrefix(tok, "turns=")); err == nil && n > 0 {
+					info.CodexTurns = n
+				}
+			} else if strings.HasPrefix(tok, "session=") {
+				info.CodexSessionID = strings.TrimSpace(strings.TrimPrefix(tok, "session="))
+			}
+		}
+		if info.CodexTurns == 0 && inner != "" {
+			// Fallback: count turn headers inside legacy <!-- CODEX_RELAY_HANDOVER --> blocks
+			info.CodexTurns = strings.Count(inner, "\n### User") + strings.Count(inner, "\n### Assistant") +
+				strings.Count(inner, "\n**User**") + strings.Count(inner, "\n**Assistant**")
+			if info.CodexTurns == 0 {
+				info.CodexTurns = 1
+			}
+		}
+		before := strings.TrimRight(text[:startIdx], "\r\n ")
+		after := strings.TrimLeft(text[endIdx+len(codexHandoverEndMarker):], "\r\n ")
+		if before != "" && after != "" {
+			text = before + "\n\n" + after
+		} else if before != "" {
+			text = before
+		} else {
+			text = after
+		}
+	}
+	return text, info
+}
+
+// StripCompactHandoverPrefix removes internal compact handover and Codex Relay handover blocks
+// from a step's user input text so mobile and web clients only render the user's real prompt text.
+func StripCompactHandoverPrefix(text string) string {
+	clean, _ := ExtractAndStripHandoverBlocks(text)
+	return clean
 }
 
 // EnsureCascadeTargetForSend resolves the active underlying cascade ID for a user send request,
@@ -769,10 +1045,10 @@ func (p *Proxy) EnsureCascadeTargetForSend(ctx context.Context, clientCascadeID 
 		return prevActiveID, false, nil
 	}
 
-	defaultStitchStore.creatingMu.Lock()
-	defer defaultStitchStore.creatingMu.Unlock()
+	unlockRoot := defaultStitchStore.lockRootCreation(rootID)
+	defer unlockRoot()
 
-	// Double-check after acquiring creation lock
+	// Double-check after acquiring per-root creation lock
 	needsRollover, prevActiveID, accountID = defaultStitchStore.needsHandoverRollover(rootID)
 	if !needsRollover {
 		return prevActiveID, false, nil
@@ -879,6 +1155,29 @@ func injectCompactSummaryIntoRawSendMap(rawMap map[string]interface{}, summary s
 		return
 	}
 	if items, ok := rawMap["items"].([]interface{}); ok && len(items) > 0 {
+		// If the message is a standalone /compact slash command, do NOT corrupt it with a text handover
+		// block in front of the slashCommand item; instead replace with a plain handover continuation prompt.
+		if firstMap, ok := items[0].(map[string]interface{}); ok {
+			if name, _, isSlash := slashCommandName(firstMap); isSlash {
+				if strings.EqualFold(name, "compact") {
+					rawMap["items"] = []interface{}{map[string]interface{}{
+						"text": WrapUserPromptWithCompactHandover(summary, "Continue seamlessly from the compacted handover summary above."),
+					}}
+					return
+				}
+				// For other slash commands (e.g. /plan), keep the slashCommand at items[0] and append context text after it.
+				for i := 1; i < len(items); i++ {
+					if itemMap, ok := items[i].(map[string]interface{}); ok {
+						if t, ok := itemMap["text"].(string); ok {
+							itemMap["text"] = WrapUserPromptWithCompactHandover(summary, t)
+							return
+						}
+					}
+				}
+				rawMap["items"] = append(items, map[string]interface{}{"text": WrapUserPromptWithCompactHandover(summary, "")})
+				return
+			}
+		}
 		for _, it := range items {
 			if itemMap, ok := it.(map[string]interface{}); ok {
 				if t, ok := itemMap["text"].(string); ok {
@@ -901,22 +1200,58 @@ func injectCompactSummaryIntoRawSendMap(rawMap map[string]interface{}, summary s
 }
 
 func makeAccountSwitchMarkerStep(accountID, createdAt string) TrajectoryStep {
+	acc := strings.TrimSpace(accountID)
 	label := "🔄 已切换账号并自动压缩历史上下文 (Compact Handover)"
-	if acc := strings.TrimSpace(accountID); acc != "" {
+	if acc != "" {
 		label = fmt.Sprintf("🔄 已切换至账号 %s 并自动压缩历史上下文 (Compact Handover)", acc)
 	}
 	if createdAt == "" {
 		createdAt = time.Now().UTC().Format(time.RFC3339)
 	}
+	// Embed a structured HTML comment tag so trajectory_parse can emit a clean "system_divider" item
+	// (respecting email masking in clients), while older clients still see a readable markdown blockquote.
+	marker := fmt.Sprintf("%s account=%s -->\n> %s", accountSwitchDividerPrefix, acc, label)
 	var s TrajectoryStep
 	s.Type = "CORTEX_STEP_TYPE_PLANNER_RESPONSE"
 	s.Status = "CORTEX_STEP_STATUS_DONE"
 	s.Metadata.CreatedAt = createdAt
 	s.Metadata.CompletedAt = createdAt
 	s.PlannerResponse = &TrajectoryPlannerResponse{
-		Response: ">" + " " + label,
+		Response: marker,
 	}
 	return s
+}
+
+// ParseAccountSwitchMarkerStep checks whether a planner response step is a synthetic account-switch
+// divider injected between stitched segments, returning (isDivider, account, fallbackLabel).
+func ParseAccountSwitchMarkerStep(resp string) (bool, string, string) {
+	trimmed := strings.TrimSpace(resp)
+	if strings.HasPrefix(trimmed, accountSwitchDividerPrefix) {
+		endIdx := strings.Index(trimmed, "-->")
+		if endIdx > 0 {
+			header := trimmed[:endIdx]
+			rest := strings.TrimSpace(trimmed[endIdx+3:])
+			rest = strings.TrimSpace(strings.TrimPrefix(rest, ">"))
+			acc := ""
+			if idx := strings.Index(header, "account="); idx >= 0 {
+				acc = strings.TrimSpace(header[idx+len("account="):])
+			}
+			return true, acc, rest
+		}
+	}
+	// Legacy format compatibility (without comment header)
+	plain := strings.TrimSpace(strings.TrimPrefix(trimmed, ">"))
+	if strings.HasPrefix(plain, "🔄 已切换账号并自动压缩历史上下文") || strings.HasPrefix(plain, "🔄 已切换至账号 ") {
+		acc := ""
+		if strings.HasPrefix(plain, "🔄 已切换至账号 ") {
+			after := strings.TrimPrefix(plain, "🔄 已切换至账号 ")
+			if idx := strings.Index(after, " 并自动压缩"); idx > 0 {
+				acc = strings.TrimSpace(after[:idx])
+			}
+		}
+		return true, acc, plain
+	}
+	return false, "", ""
 }
 
 // ResolveGlobalStepToSegment maps a stitched global stepIndex on rootCascadeID to the owning

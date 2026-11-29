@@ -1,7 +1,7 @@
 import SwiftUI
 import UIKit
 
-// MARK: - 首页 codex reley 列表卡片
+// MARK: - 首页 Codex Relay 列表卡片
 
 public struct CodexRelaySessionCardView: View {
     public let session: CodexRelaySessionSummary
@@ -211,7 +211,7 @@ public struct CodexRelaySessionSheet: View {
 
                 continueComposerBar
             }
-            .navigationTitle("codex reley")
+            .navigationTitle("Codex Relay")
             .navigationBarTitleDisplayMode(.inline)
             .toolbar {
                 ToolbarItem(placement: .topBarLeading) {

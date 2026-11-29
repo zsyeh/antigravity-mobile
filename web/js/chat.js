@@ -2566,6 +2566,84 @@ function buildDesktopTimelineHtml(item) {
   return `<div class="desktop-step-timeline">${rows}</div>`;
 }
 
+function parseAccountSwitchMarkerStepWeb(rawResp) {
+  const trimmed = String(rawResp || "").trim();
+  const prefix = "<!-- MGY_ACCOUNT_SWITCH_DIVIDER";
+  if (!trimmed.startsWith(prefix)) return null;
+  const endIdx = trimmed.indexOf("-->");
+  if (endIdx < 0) return null;
+  const header = trimmed.slice(0, endIdx);
+  let rest = trimmed.slice(endIdx + 3).trim();
+  if (rest.startsWith(">")) rest = rest.slice(1).trim();
+  let account = "";
+  const accMatch = header.match(/account=([^\s]+)/);
+  if (accMatch && accMatch[1]) {
+    account = accMatch[1].trim();
+  }
+  return { account, label: rest };
+}
+
+function extractHandoverBlocksWeb(rawText) {
+  let text = String(rawText || "");
+  const info = {
+    compactSummary: "",
+    codexSummary: "",
+    codexTurns: 0,
+    codexSessionId: "",
+  };
+
+  const compactPairs = [
+    ["<!-- CONTEXT_HANDOVER_SUMMARY -->", "<!-- /CONTEXT_HANDOVER_SUMMARY -->"],
+    ["<!-- MGY_COMPACT_HANDOVER_V1 -->", "<!-- /MGY_COMPACT_HANDOVER_V1 -->"],
+  ];
+  for (const [startTag, endTag] of compactPairs) {
+    while (true) {
+      const sIdx = text.indexOf(startTag);
+      if (sIdx < 0) break;
+      const eIdx = text.indexOf(endTag, sIdx + startTag.length);
+      if (eIdx < 0) break;
+      const inner = text.slice(sIdx + startTag.length, eIdx).trim();
+      if (inner && !info.compactSummary) info.compactSummary = inner;
+      const before = text.slice(0, sIdx).replace(/[\r\n ]+$/, "");
+      const after = text.slice(eIdx + endTag.length).replace(/^[\r\n ]+/, "");
+      text = before && after ? `${before}\n\n${after}` : (before || after);
+    }
+  }
+
+  const codexPrefix = "<!-- CODEX_RELAY_HANDOVER";
+  const codexEndTag = "<!-- /CODEX_RELAY_HANDOVER -->";
+  while (true) {
+    const sIdx = text.indexOf(codexPrefix);
+    if (sIdx < 0) break;
+    const headerClose = text.indexOf("-->", sIdx);
+    if (headerClose < 0) break;
+    const headerEnd = headerClose + 3;
+    const headerTag = text.slice(sIdx, headerEnd);
+    const eIdx = text.indexOf(codexEndTag, headerEnd);
+    if (eIdx < 0) break;
+    const inner = text.slice(headerEnd, eIdx).trim();
+    if (inner && !info.codexSummary) info.codexSummary = inner;
+    const turnsMatch = headerTag.match(/turns=(\d+)/);
+    if (turnsMatch) {
+      const n = parseInt(turnsMatch[1], 10);
+      if (n > 0) info.codexTurns = n;
+    }
+    const sessMatch = headerTag.match(/session=([^\s]+)/);
+    if (sessMatch && sessMatch[1]) {
+      info.codexSessionId = sessMatch[1].trim();
+    }
+    if (!info.codexTurns && inner) {
+      const turnHeaders = (inner.match(/(?:^|\n)(?:### (?:User|Assistant)|\*\*(?:User|Assistant)\*\*)/g) || []).length;
+      info.codexTurns = turnHeaders > 0 ? turnHeaders : 1;
+    }
+    const before = text.slice(0, sIdx).replace(/[\r\n ]+$/, "");
+    const after = text.slice(eIdx + codexEndTag.length).replace(/^[\r\n ]+/, "");
+    text = before && after ? `${before}\n\n${after}` : (before || after);
+  }
+
+  return { text, ...info };
+}
+
 function groupSteps(steps) {
   if (!steps || !steps.length) return [];
 
@@ -2636,6 +2714,25 @@ function groupSteps(steps) {
       continue;
     }
 
+    if (type === "system_divider") {
+      flushBatch();
+      insertTurnPlan();
+      pendingFocus = "";
+      pendingToolsStartedAt = "";
+      items.push({
+        type: "system_divider",
+        id: `item-divider-${i}`,
+        index: i,
+        account: (s.handoverAccount || s.account || "").trim(),
+        label: (s.text || s.label || "").trim(),
+        handoverSummary: (s.handoverSummary || "").trim(),
+        timestamp: s.timestamp || stepCreatedTimestampWeb(s),
+        step: s
+      });
+      turnStartItemIdx = items.length;
+      continue;
+    }
+
     if (type === "CORTEX_STEP_TYPE_USER_INPUT") {
       flushBatch();
       insertTurnPlan();
@@ -2644,14 +2741,34 @@ function groupSteps(steps) {
       const extracted = typeof extractUserInputTextAndSlashCommands === "function"
         ? extractUserInputTextAndSlashCommands(s.userInput)
         : { text: (s.userInput?.userResponse || s.userInput?.items?.[0]?.text || "").trim(), slashCommands: [] };
-      const userText = extracted.text;
+      const handoverInfo = extractHandoverBlocksWeb(extracted.text);
+      if (handoverInfo.compactSummary && items.length > 0 && items[items.length - 1].type === "system_divider" && !items[items.length - 1].handoverSummary) {
+        items[items.length - 1].handoverSummary = handoverInfo.compactSummary;
+      }
+      let userText = handoverInfo.text;
+      if (!userText.trim() && handoverInfo.codexSummary) {
+        userText = "继续此 Codex 会话";
+      }
+      const codexHandover = handoverInfo.codexSummary
+        ? {
+            turns: handoverInfo.codexTurns || 1,
+            sessionId: handoverInfo.codexSessionId || "",
+            content: handoverInfo.codexSummary
+          }
+        : (s.codexHandoverSummary
+            ? {
+                turns: Number(s.codexHandoverTurns) || 1,
+                sessionId: s.codexSessionId || "",
+                content: String(s.codexHandoverSummary)
+              }
+            : null);
       const slashCommands = extracted.slashCommands;
       const hasMedia = Array.isArray(s.userInput?.media) && s.userInput.media.length > 0;
       const hasImages = Array.isArray(s.userInput?.images) && s.userInput.images.length > 0;
       const isArtifactApproval = Array.isArray(s.userInput?.artifactComments) && s.userInput.artifactComments.length > 0 && !userText;
       const isSystemApprovalText = userText.startsWith("Comments on artifact URI:") || userText.includes("The user has approved this document");
 
-      if ((userText && !isArtifactApproval && !isSystemApprovalText) || hasMedia || hasImages) {
+      if ((userText && !isArtifactApproval && !isSystemApprovalText) || hasMedia || hasImages || codexHandover) {
         const mediaList = [];
         const imageUrls = [];
         if (hasMedia) {
@@ -2683,6 +2800,7 @@ function groupSteps(steps) {
           media: mediaList,
           imageUrls: imageUrls,
           isScheduledTask: isScheduledPrompt,
+          codexHandover: codexHandover,
           step: s
         });
       }
@@ -2690,6 +2808,25 @@ function groupSteps(steps) {
     } else if (type === "CORTEX_STEP_TYPE_PLANNER_RESPONSE") {
       const p = s.plannerResponse || {};
       const rawResp = (p.response || "").trim();
+      const dividerMarker = parseAccountSwitchMarkerStepWeb(rawResp);
+      if (dividerMarker) {
+        flushBatch();
+        insertTurnPlan();
+        pendingFocus = "";
+        pendingToolsStartedAt = "";
+        items.push({
+          type: "system_divider",
+          id: `item-divider-${i}`,
+          index: i,
+          account: dividerMarker.account,
+          label: dividerMarker.label,
+          handoverSummary: "",
+          timestamp: stepCreatedTimestampWeb(s),
+          step: s
+        });
+        turnStartItemIdx = items.length;
+        continue;
+      }
       const resp = cleanInternalSystemMessage(rawResp);
       const thinking = (p.rawThinking || p.thinking || "").trim();
       const stRaw = s.status || "";
@@ -2900,10 +3037,15 @@ function getItemFingerprint(item, isRunning, isLastItem, isActivePlan = false) {
     const statusSig = (sp.items || []).map(it => `${it.key}:${it.status}:${it.title || ""}`).join("|");
     return `sp:${sp.anchorStepIndex || 0}:${isActivePlan ? 1 : 0}:${statusSig}`;
   }
+  if (item.type === "system_divider") {
+    const maskedFlag = typeof isCockpitEmailMasked !== "undefined" && isCockpitEmailMasked ? 1 : 0;
+    return `sd:${item.account || ""}:${item.label || ""}:${(item.handoverSummary || "").length}:m${maskedFlag}`;
+  }
   if (item.type === "user") {
     const mediaLen = (item.media || []).length;
     const scKey = (item.slashCommands || []).map(c => c.name).join(",");
-    return `u:${item.text.length}:${item.text.slice(-10)}:m${mediaLen}:sc${scKey}:st${item.isScheduledTask ? 1 : 0}`;
+    const chKey = item.codexHandover ? `${item.codexHandover.turns}:${(item.codexHandover.content || "").length}` : "0";
+    return `u:${item.text.length}:${item.text.slice(-10)}:m${mediaLen}:sc${scKey}:st${item.isScheduledTask ? 1 : 0}:ch${chKey}`;
   }
   if (item.type === "agent") {
     const thinkLen = (item.thinking || "").length;
@@ -3284,7 +3426,72 @@ function generateItemHtml(item, isRunning, isLastItem, isActivePlan = false) {
   if (item.type === "workflow") {
     return buildWorkflowCardHtml(item.workflow);
   }
+  if (item.type === "system_divider") {
+    const masked = typeof isCockpitEmailMasked !== "undefined" && isCockpitEmailMasked;
+    const rawAcc = (item.account || "").trim();
+    const displayAcc = rawAcc && masked && typeof maskEmail === "function" ? maskEmail(rawAcc) : rawAcc;
+    let pillText = displayAcc
+      ? `已切换至 ${displayAcc} · 上下文已衔接`
+      : "已切换账号 · 上下文已衔接";
+    if (!rawAcc && item.label) {
+      let cleanLbl = item.label.replace(/^🔄\s*/, "").trim();
+      if (masked && typeof maskEmail === "function") {
+        cleanLbl = cleanLbl.replace(/[A-Za-z0-9._%+-]+@[A-Za-z0-9.-]+\.[A-Za-z]{2,}/g, (m) => maskEmail(m));
+      }
+      pillText = cleanLbl;
+    }
+    const summaryText = (item.handoverSummary || "").trim();
+    if (summaryText) {
+      return `
+        <div class="timeline-divider-wrap">
+          <details class="timeline-divider-details">
+            <summary class="timeline-divider-summary">
+              <span class="timeline-divider-line" aria-hidden="true"></span>
+              <span class="timeline-divider-pill is-expandable">
+                <span class="timeline-divider-icon" aria-hidden="true">⇄</span>
+                <span data-i18n-skip="1">${escapeHtml(pillText)}</span>
+                <svg class="timeline-divider-chevron" width="11" height="11" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.4" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><polyline points="6 9 12 15 18 9"></polyline></svg>
+              </span>
+              <span class="timeline-divider-line" aria-hidden="true"></span>
+            </summary>
+            <div class="timeline-divider-summary-card">
+              <div class="timeline-divider-summary-head">交接上下文摘要 (Compact Handover)</div>
+              <pre class="timeline-divider-summary-body" data-i18n-skip="1">${escapeHtml(summaryText)}</pre>
+            </div>
+          </details>
+        </div>
+      `;
+    }
+    return `
+      <div class="timeline-divider-wrap">
+        <div class="timeline-divider">
+          <span class="timeline-divider-line" aria-hidden="true"></span>
+          <span class="timeline-divider-pill">
+            <span class="timeline-divider-icon" aria-hidden="true">⇄</span>
+            <span data-i18n-skip="1">${escapeHtml(pillText)}</span>
+          </span>
+          <span class="timeline-divider-line" aria-hidden="true"></span>
+        </div>
+      </div>
+    `;
+  }
   if (item.type === "user") {
+    let codexHandoverHtml = "";
+    if (item.codexHandover && item.codexHandover.content) {
+      const turns = Number(item.codexHandover.turns) || 1;
+      const sessTag = item.codexHandover.sessionId ? ` · ${item.codexHandover.sessionId.slice(0, 8)}` : "";
+      codexHandoverHtml = `
+        <details class="codex-handover-card">
+          <summary class="codex-handover-summary">
+            <span class="codex-handover-badge-icon" aria-hidden="true">⇄</span>
+            <span class="codex-handover-badge-text">已导入 Codex 上下文 (${turns} 条)</span>
+            ${sessTag ? `<span class="codex-handover-session" data-i18n-skip="1">${escapeHtml(sessTag)}</span>` : ""}
+            <svg class="codex-handover-chevron" width="12" height="12" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.3" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><polyline points="6 9 12 15 18 9"></polyline></svg>
+          </summary>
+          <pre class="codex-handover-body" data-i18n-skip="1">${escapeHtml(item.codexHandover.content)}</pre>
+        </details>
+      `;
+    }
     let imagesHtml = "";
     if (item.imageUrls && item.imageUrls.length > 0) {
       imagesHtml = `<div class="user-message-images">` +
@@ -3315,17 +3522,17 @@ function generateItemHtml(item, isRunning, isLastItem, isActivePlan = false) {
       const schedLabel = typeof t === "function" ? t("定时任务") : "定时任务";
       const alarmSvg = '<svg class="scheduled-task-alarm-icon" width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><circle cx="12" cy="13" r="8"></circle><path d="M12 9v4l2 2"></path><path d="M5 3 2 6"></path><path d="m22 6-3-3"></path><path d="M6.38 18.7 4 21"></path><path d="M17.64 18.67 20 21"></path></svg>';
       const schedBubbleHtml = `<div class="bubble scheduled-task-bubble" data-action="toggle-scheduled-prompt" role="button" tabindex="0" aria-expanded="false">${imagesHtml}<div class="scheduled-task-header">${alarmSvg}<span>${escapeHtml(schedLabel)}</span></div><div class="user-message-text scheduled-task-body" data-i18n-skip="1">${renderedUserText}</div></div>`;
-      if (!filesHtml) {
+      if (!filesHtml && !codexHandoverHtml) {
         return `<div class="bubble-col">${schedBubbleHtml}${buildMessageActionsHtml("user")}</div>`;
       }
-      return `<div class="bubble-col user-bubble-stack">${filesHtml}${schedBubbleHtml}${buildMessageActionsHtml("user")}</div>`;
+      return `<div class="bubble-col user-bubble-stack">${codexHandoverHtml}${filesHtml}${schedBubbleHtml}${buildMessageActionsHtml("user")}</div>`;
     }
     const bubbleInner = `${imagesHtml}${renderedUserText ? `<div class="user-message-text" data-i18n-skip="1">${renderedUserText}</div>` : ""}`;
-    if (!filesHtml) {
+    if (!filesHtml && !codexHandoverHtml) {
       return `<div class="bubble-col"><div class="bubble">${bubbleInner}</div>${buildMessageActionsHtml("user")}</div>`;
     }
     const bubbleHtml = bubbleInner ? `<div class="bubble">${bubbleInner}</div>` : "";
-    return `<div class="bubble-col user-bubble-stack">${filesHtml}${bubbleHtml}${buildMessageActionsHtml("user")}</div>`;
+    return `<div class="bubble-col user-bubble-stack">${codexHandoverHtml}${filesHtml}${bubbleHtml}${buildMessageActionsHtml("user")}</div>`;
   }
 
   if (item.type === "agent") {
@@ -3553,6 +3760,8 @@ function renderMessages(steps, isRunning = false) {
         rowClass = "message-row workflow-row";
       } else if (item.type === "step_plan") {
         rowClass = "message-row step-plan-row";
+      } else if (item.type === "system_divider") {
+        rowClass = "message-row timeline-divider-row";
       }
 
       const newEl = document.createElement("div");
@@ -3609,6 +3818,8 @@ function renderMessages(steps, isRunning = false) {
         rowClass = "message-row workflow-row";
       } else if (item.type === "step_plan") {
         rowClass = "message-row step-plan-row";
+      } else if (item.type === "system_divider") {
+        rowClass = "message-row timeline-divider-row";
       }
 
       let existingEl = document.getElementById(item.id);

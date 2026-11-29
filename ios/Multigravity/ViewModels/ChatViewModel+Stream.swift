@@ -161,6 +161,13 @@ extension ChatViewModel {
         if payload.isScheduledTask == true && !self.isScheduledTask {
             self.isScheduledTask = true
         }
+        if let sealed = payload.sealedBeforeStepIndex {
+            if self.sealedBeforeStepIndex != sealed {
+                self.sealedBeforeStepIndex = sealed
+            }
+        } else if payload.isFullSnapshot == true && self.sealedBeforeStepIndex != nil {
+            self.sealedBeforeStepIndex = nil
+        }
         
         if let rawMessages = payload.messages {
             let parsedMessages = rawMessages.map { item -> ChatMessage in
@@ -172,6 +179,7 @@ extension ChatViewModel {
                     case "subagent": return .subagent
                     case "workflow": return .workflow
                     case "step_plan": return .stepPlan
+                    case "system_divider": return .systemDivider
                     default: return .toolBatch(count: item.toolCount ?? 1, tools: item.toolNames ?? [])
                     }
                 }()
@@ -224,7 +232,11 @@ extension ChatViewModel {
                     thinkingDuration: item.thinkingDuration,
                     thinkingBlocks: item.thinkingBlocks,
                     toolDetails: item.toolDetails,
-                    isScheduledTask: item.isScheduledTask
+                    isScheduledTask: item.isScheduledTask,
+                    handoverAccount: item.handoverAccount,
+                    handoverSummary: item.handoverSummary,
+                    codexHandoverTurns: item.codexHandoverTurns,
+                    codexHandoverSessionId: item.codexHandoverSessionId
                 )
             }
             var mergedParsedMessages: [ChatMessage] = []
@@ -268,6 +280,7 @@ extension ChatViewModel {
                         self.duration = String(localized: "0秒")
                         self.isNewConversation = true
                         self.currentTitle = self.emptyConversationTitle
+                        self.sealedBeforeStepIndex = nil
                     }
                     self.saveEmptySessionToCache()
                 }
@@ -428,7 +441,8 @@ extension ChatViewModel {
             runningTasks: self.runningTasks,
             workspaceName: self.workspaceName,
             branchOrigin: self.branchOrigin,
-            sideQuestions: self.sideQuestions.isEmpty ? nil : self.sideQuestions
+            sideQuestions: self.sideQuestions.isEmpty ? nil : self.sideQuestions,
+            sealedBeforeStepIndex: self.sealedBeforeStepIndex
         ))
         if self.pendingOptimisticMessageId == nil {
             self.knownServerMessageIds = Set(toCache.map(\.id))

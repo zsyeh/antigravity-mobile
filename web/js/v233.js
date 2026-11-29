@@ -73,7 +73,8 @@
       kind === "alerts" ||
       kind === "quotaDisplay" ||
       kind === "aiAssist" ||
-      kind === "hostUpdates"
+      kind === "hostUpdates" ||
+      kind === "customRelay"
         ? kind
         : null;
     const headerMain = document.getElementById("settings-header-main");
@@ -86,6 +87,7 @@
     const subAiAssist = document.getElementById("settings-sub-ai-assist");
     const subQuotaDisplay = document.getElementById("settings-sub-quota-display");
     const subHostUpdates = document.getElementById("settings-sub-host-updates");
+    const subRelay = document.getElementById("settings-sub-relay");
     const subTitle = document.getElementById("settings-sub-title");
     const hostRefreshBtn = document.getElementById("btn-settings-host-refresh");
     const subCloseBtn = document.getElementById("btn-sheet-settings-close-sub");
@@ -117,6 +119,7 @@
     subQuotaDisplay?.classList.add("hidden");
     subAiAssist?.classList.add("hidden");
     subHostUpdates?.classList.add("hidden");
+    subRelay?.classList.add("hidden");
 
     const isHostUpdates = activeSettingsSubpage === "hostUpdates";
     hostRefreshBtn?.classList.toggle("hidden", !isHostUpdates);
@@ -142,6 +145,10 @@
       if (subTitle) subTitle.textContent = typeof t === "function" ? t("宿主机更新") : "宿主机更新";
       subHostUpdates?.classList.remove("hidden");
       window.Phase4?.mountHostUpdatesSubpage?.();
+    } else if (activeSettingsSubpage === "customRelay") {
+      if (subTitle) subTitle.textContent = typeof t === "function" ? t("自建 VPS 中继") : "自建 VPS 中继";
+      subRelay?.classList.remove("hidden");
+      window.FoldersRelay?.mountCustomRelaySubpage?.();
     } else {
       if (subTitle) subTitle.textContent = typeof t === "function" ? t("精简模式") : "精简模式";
       subCompact?.classList.remove("hidden");
@@ -272,6 +279,7 @@
     document.getElementById("btn-open-alerts-settings")?.addEventListener("click", () => openSettingsSubpage("alerts"));
     document.getElementById("btn-open-ai-assist-settings")?.addEventListener("click", () => openSettingsSubpage("aiAssist"));
     document.getElementById("btn-open-quota-display-settings")?.addEventListener("click", () => openSettingsSubpage("quotaDisplay"));
+    document.getElementById("btn-open-custom-relay-settings")?.addEventListener("click", () => openSettingsSubpage("customRelay"));
     document.getElementById("btn-settings-sub-back")?.addEventListener("click", () => openSettingsSubpage(null));
     document.getElementById("btn-settings-host-refresh")?.addEventListener("click", () => {
       window.Phase4?.refreshHostUpdatesSubpage?.();

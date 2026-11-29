@@ -123,7 +123,15 @@ function initApp() {
     const triggerDirectPureChat = () => {
       if (typeof triggerHaptic === "function") triggerHaptic("medium");
       if (typeof startDraftSession === "function") {
-        startDraftSession({ isPure: true, name: "新对话", path: "", uri: "", rawId: "outside-of-project" });
+        const activeFolder = window.FoldersRelay?.getActiveFolder?.();
+        startDraftSession({
+          isPure: true,
+          name: "新对话",
+          path: "",
+          uri: "",
+          rawId: "outside-of-project",
+          targetFolderId: activeFolder?.id || undefined
+        });
       }
     };
 
@@ -1082,6 +1090,9 @@ function initApp() {
   initMarkdownViewer();
   if (window.Phase3 && typeof window.Phase3.init === "function") {
     window.Phase3.init();
+  }
+  if (window.FoldersRelay && typeof window.FoldersRelay.init === "function") {
+    window.FoldersRelay.init();
   }
 
   // Handle PWA shortcut action query params e.g. /?action=new (reuses urlParams declared above)

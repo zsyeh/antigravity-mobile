@@ -94,6 +94,9 @@ async function sendMessage(options = null) {
       }
 
       const newCascadeId = data.cascadeId;
+      if (sessionToCreate.targetFolderId && window.FoldersRelay?.addConversationToFolder) {
+        window.FoldersRelay.addConversationToFolder(sessionToCreate.targetFolderId, newCascadeId).catch(() => {});
+      }
       if (needsSeparateMessage) {
         const mediaPayload = imagesToSend.map(img => ({
           inlineData: img.base64Data,
@@ -917,8 +920,10 @@ function renderNewProjectsList(projects) {
     countEl.textContent = projects && projects.length > 0 ? `${projects.length} 个工作区` : "选择模式";
   }
 
-  // 1. Chat card (Pure Chat / no workspace)
-  let html = `
+  // 1. Top Quick Actions: New Pure Chat in Current Category + New Category (FoldersRelay)
+  let html = typeof window.FoldersRelay?.buildNewSheetTopHtml === "function"
+    ? window.FoldersRelay.buildNewSheetTopHtml()
+    : `
     <div class="project-select-card chat-card" data-mode="chat">
       <div class="project-card-icon indigo">
         <svg width="22" height="22" viewBox="0 0 24 24" fill="currentColor">
@@ -1001,8 +1006,18 @@ function renderNewProjectsList(projects) {
       triggerHaptic("medium");
       closeNewSheet();
       const mode = card.getAttribute("data-mode");
-      if (mode === "chat") {
-        startDraftSession({ isPure: true, name: "新对话", path: "", uri: "", rawId: "outside-of-project" });
+      if (mode === "chat" || mode === "chat-current-folder") {
+        const folderId = card.getAttribute("data-folder-id") || "";
+        startDraftSession({
+          isPure: true,
+          name: "新对话",
+          path: "",
+          uri: "",
+          rawId: "outside-of-project",
+          targetFolderId: folderId || undefined
+        });
+      } else if (mode === "new-folder") {
+        window.FoldersRelay?.openFolderEditor?.(null);
       } else if (mode === "custom") {
         const defaultPath = (projects && projects.length > 0 && projects[0].path) ? projects[0].path : "/home/jiuzai";
         const customPath = prompt(typeof t === "function" ? t("请输入 NAS 工作区目录路径 (例如 /home/jiuzai 或 /vol1/1000):") : "请输入 NAS 工作区目录路径 (例如 /home/jiuzai 或 /vol1/1000):", defaultPath);
@@ -1317,6 +1332,7 @@ function openSettingsSheet() {
   checkGatewayStatus();
   updateAuthUI();
   if (typeof loadModelCatalog === "function") loadModelCatalog(false);
+  window.FoldersRelay?.refreshRelaySummary?.();
   const sheet = document.getElementById("sheet-settings");
   if (sheet) sheet.classList.remove("hidden");
 }

@@ -68,6 +68,9 @@ public final class ChatViewModel {
 
     public var cascadeId: String {
         didSet {
+            if oldValue != cascadeId && !oldValue.isEmpty {
+                self.sealedBeforeStepIndex = nil
+            }
             if !cascadeId.isEmpty {
                 Self.activeCascadeId = cascadeId
             }
@@ -444,13 +447,28 @@ public final class ChatViewModel {
     
     // Revert / Undo State
     public var revertPreview: RevertPreviewResponse? = nil
+    public var revertPreviewError: String? = nil
     public var activeUndoMessage: ChatMessage? = nil
     public var showConfirmUndoSheet: Bool = false
     public var isReverting: Bool = false
     public var isLoadingRevertPreview: Bool = false
     public var undoErrorMessage: String? = nil
+    /// Stitched continuation boundary: steps strictly below this index belong to a sealed pre-switch segment and cannot be reverted.
+    public var sealedBeforeStepIndex: Int? = nil
     @ObservationIgnored var undoPreviewTask: Task<Void, Never>? = nil
     public var focusInputTrigger: Int = 0
+
+    public func isSealedStep(stepIndex: Int) -> Bool {
+        if let boundary = sealedBeforeStepIndex, stepIndex < boundary {
+            return true
+        }
+        return false
+    }
+
+    public func isSealedMessage(_ message: ChatMessage) -> Bool {
+        guard let stepIndex = extractStepIndex(from: message) else { return false }
+        return isSealedStep(stepIndex: stepIndex)
+    }
 
     // 本会话改动 / Git 提交 / Markdown 导出
     /// 进程内按网关地址缓存的斜杠命令列表：新建草稿首帧即可复用，避免推入后异步回包引起启动台卡片重排。
@@ -801,6 +819,7 @@ public final class ChatViewModel {
         if let sides = cached.sideQuestions {
             self.sideQuestions = sides
         }
+        self.sealedBeforeStepIndex = cached.sealedBeforeStepIndex
         let userMsgs = healed.filter { $0.isUser }
         self.queuedMessages = (cached.queuedMessages ?? []).filter { qm in
             Self.isUserQueuedItem(qm) && !Self.isQueuedItemInMessages(qm, userMessages: userMsgs)
@@ -838,6 +857,7 @@ public final class ChatViewModel {
                 queuedMessages: cached.queuedMessages,
                 runningTasks: cached.runningTasks,
                 workspaceName: cached.workspaceName,
+                sealedBeforeStepIndex: cached.sealedBeforeStepIndex,
                 savedAt: cached.savedAt
             ))
         }
@@ -999,6 +1019,7 @@ public final class ChatViewModel {
             if let sides = cached.sideQuestions {
                 self.sideQuestions = sides
             }
+            self.sealedBeforeStepIndex = cached.sealedBeforeStepIndex
             let userMsgs = healed.filter { $0.isUser }
             self.queuedMessages = (cached.queuedMessages ?? []).filter { qm in
                 Self.isUserQueuedItem(qm) && !Self.isQueuedItemInMessages(qm, userMessages: userMsgs)
@@ -1023,6 +1044,7 @@ public final class ChatViewModel {
                     queuedMessages: cached.queuedMessages,
                     runningTasks: cached.runningTasks,
                     workspaceName: cached.workspaceName,
+                    sealedBeforeStepIndex: cached.sealedBeforeStepIndex,
                     savedAt: cached.savedAt
                 ))
             }
@@ -1130,6 +1152,13 @@ public final class ChatViewModel {
             if result.isScheduledTask == true && !self.isScheduledTask {
                 self.isScheduledTask = true
             }
+            if let sealed = result.sealedBeforeStepIndex {
+                if self.sealedBeforeStepIndex != sealed {
+                    self.sealedBeforeStepIndex = sealed
+                }
+            } else if !isBackgroundPoll && self.sealedBeforeStepIndex != nil {
+                self.sealedBeforeStepIndex = nil
+            }
             
             if result.messages.isEmpty {
                 if self.pendingOptimisticMessageId == nil {
@@ -1144,6 +1173,7 @@ public final class ChatViewModel {
                         self.duration = String(localized: "0秒")
                         self.isNewConversation = true
                         self.currentTitle = self.emptyConversationTitle
+                        self.sealedBeforeStepIndex = nil
                     }
                     self.saveEmptySessionToCache()
                 }
@@ -1263,7 +1293,8 @@ public final class ChatViewModel {
                 runningTasks: self.runningTasks,
                 workspaceName: self.workspaceName,
                 branchOrigin: self.branchOrigin,
-                sideQuestions: self.sideQuestions.isEmpty ? nil : self.sideQuestions
+                sideQuestions: self.sideQuestions.isEmpty ? nil : self.sideQuestions,
+                sealedBeforeStepIndex: self.sealedBeforeStepIndex
             ))
             if self.pendingOptimisticMessageId == nil {
                 self.knownServerMessageIds = Set(toCache.map(\.id))
@@ -1387,6 +1418,9 @@ public final class ChatViewModel {
             if let outline = result.turnOutline, !outline.isEmpty, self.turnOutline != outline {
                 self.turnOutline = outline
             }
+            if let sealed = result.sealedBeforeStepIndex, self.sealedBeforeStepIndex != sealed {
+                self.sealedBeforeStepIndex = sealed
+            }
             let existingIds = Set(self.messages.map(\.id))
             let uniqueOlder = result.messages.filter { !existingIds.contains($0.id) }
             let combined = uniqueOlder + self.messages
@@ -1422,7 +1456,8 @@ public final class ChatViewModel {
                 runningTasks: self.runningTasks,
                 workspaceName: self.workspaceName,
                 branchOrigin: self.branchOrigin,
-                sideQuestions: self.sideQuestions.isEmpty ? nil : self.sideQuestions
+                sideQuestions: self.sideQuestions.isEmpty ? nil : self.sideQuestions,
+                sealedBeforeStepIndex: self.sealedBeforeStepIndex
             ))
             
             UIImpactFeedbackGenerator(style: .light).impactOccurred()
@@ -1493,6 +1528,9 @@ public final class ChatViewModel {
                 if let outline = result.turnOutline, !outline.isEmpty, self.turnOutline != outline {
                     self.turnOutline = outline
                 }
+                if let sealed = result.sealedBeforeStepIndex, self.sealedBeforeStepIndex != sealed {
+                    self.sealedBeforeStepIndex = sealed
+                }
 
                 let existingIds = Set(self.messages.map(\.id))
                 let uniqueOlder = result.messages.filter { !existingIds.contains($0.id) }
@@ -1529,7 +1567,8 @@ public final class ChatViewModel {
                     proceedArtifactUri: self.proceedArtifactUri,
                     pendingInteraction: self.pendingInteraction,
                     queuedMessages: self.queuedMessages,
-                    runningTasks: self.runningTasks
+                    runningTasks: self.runningTasks,
+                    sealedBeforeStepIndex: self.sealedBeforeStepIndex
                 ))
             }
         } catch {

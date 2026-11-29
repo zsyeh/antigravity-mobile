@@ -678,3 +678,809 @@ public struct ContextMeterItem: Codable, Sendable, Equatable {
         return plain.date(from: raw)
     }
 }
+
+// MARK: - Cockpit Usage Analytics (Switches, Token vs Quota %, Quota Resets)
+
+public enum CockpitAnalyticsRange: String, CaseIterable, Identifiable, Sendable {
+    case today = "today"
+    case sevenDays = "7d"
+    case thirtyDays = "30d"
+    case all = "all"
+
+    public var id: String { rawValue }
+
+    public var label: String {
+        switch self {
+        case .today: return String(localized: "今日")
+        case .sevenDays: return String(localized: "7天")
+        case .thirtyDays: return String(localized: "30天")
+        case .all: return String(localized: "全部")
+        }
+    }
+}
+
+public struct AnalyticsSummary: Codable, Sendable, Equatable {
+    public let totalTokens: Int64
+    public let inputTokens: Int64
+    public let outputTokens: Int64
+    public let cacheReadTokens: Int64
+    public let thinkingTokens: Int64
+    public let totalSteps: Int
+    public let totalCostUsd: Double
+    public let totalQuotaPct: Double
+    public let accountCount: Int
+    public let activeDays: Int
+    public let totalSwitches: Int
+    public let totalResets: Int
+
+    public static let empty = AnalyticsSummary()
+
+    public init(
+        totalTokens: Int64 = 0,
+        inputTokens: Int64 = 0,
+        outputTokens: Int64 = 0,
+        cacheReadTokens: Int64 = 0,
+        thinkingTokens: Int64 = 0,
+        totalSteps: Int = 0,
+        totalCostUsd: Double = 0,
+        totalQuotaPct: Double = 0,
+        accountCount: Int = 0,
+        activeDays: Int = 0,
+        totalSwitches: Int = 0,
+        totalResets: Int = 0
+    ) {
+        self.totalTokens = totalTokens
+        self.inputTokens = inputTokens
+        self.outputTokens = outputTokens
+        self.cacheReadTokens = cacheReadTokens
+        self.thinkingTokens = thinkingTokens
+        self.totalSteps = totalSteps
+        self.totalCostUsd = totalCostUsd
+        self.totalQuotaPct = totalQuotaPct
+        self.accountCount = accountCount
+        self.activeDays = activeDays
+        self.totalSwitches = totalSwitches
+        self.totalResets = totalResets
+    }
+
+    public var cacheHitRate: Double? {
+        let denom = max(Int64(0), inputTokens) + max(Int64(0), cacheReadTokens)
+        guard denom > 0 else { return nil }
+        return min(100.0, max(0.0, (Double(cacheReadTokens) / Double(denom)) * 100.0))
+    }
+
+    enum CodingKeys: String, CodingKey {
+        case totalTokens = "total_tokens"
+        case inputTokens = "input_tokens"
+        case outputTokens = "output_tokens"
+        case cacheReadTokens = "cache_read_tokens"
+        case thinkingTokens = "thinking_tokens"
+        case totalSteps = "total_steps"
+        case totalCostUsd = "total_cost_usd"
+        case totalQuotaPct = "total_quota_pct"
+        case accountCount = "account_count"
+        case activeDays = "active_days"
+        case totalSwitches = "total_switches"
+        case totalResets = "total_resets"
+    }
+
+    public init(from decoder: Decoder) throws {
+        let c = try decoder.container(keyedBy: CodingKeys.self)
+        self.totalTokens = try c.decodeIfPresent(Int64.self, forKey: .totalTokens) ?? 0
+        self.inputTokens = try c.decodeIfPresent(Int64.self, forKey: .inputTokens) ?? 0
+        self.outputTokens = try c.decodeIfPresent(Int64.self, forKey: .outputTokens) ?? 0
+        self.cacheReadTokens = try c.decodeIfPresent(Int64.self, forKey: .cacheReadTokens) ?? 0
+        self.thinkingTokens = try c.decodeIfPresent(Int64.self, forKey: .thinkingTokens) ?? 0
+        self.totalSteps = try c.decodeIfPresent(Int.self, forKey: .totalSteps) ?? 0
+        self.totalCostUsd = try c.decodeIfPresent(Double.self, forKey: .totalCostUsd) ?? 0
+        self.totalQuotaPct = try c.decodeIfPresent(Double.self, forKey: .totalQuotaPct) ?? 0
+        self.accountCount = try c.decodeIfPresent(Int.self, forKey: .accountCount) ?? 0
+        self.activeDays = try c.decodeIfPresent(Int.self, forKey: .activeDays) ?? 0
+        self.totalSwitches = try c.decodeIfPresent(Int.self, forKey: .totalSwitches) ?? 0
+        self.totalResets = try c.decodeIfPresent(Int.self, forKey: .totalResets) ?? 0
+    }
+}
+
+public struct AccountSwitchStats: Codable, Sendable, Equatable {
+    public let totalCount: Int
+    public let manualCount: Int
+    public let autoCount: Int
+    public let externalCount: Int
+    public let rangeCount: Int
+    public let lastSwitchAt: Int64?
+    public let lastFromEmail: String?
+    public let lastToEmail: String?
+
+    public static let empty = AccountSwitchStats()
+
+    public init(
+        totalCount: Int = 0,
+        manualCount: Int = 0,
+        autoCount: Int = 0,
+        externalCount: Int = 0,
+        rangeCount: Int = 0,
+        lastSwitchAt: Int64? = nil,
+        lastFromEmail: String? = nil,
+        lastToEmail: String? = nil
+    ) {
+        self.totalCount = totalCount
+        self.manualCount = manualCount
+        self.autoCount = autoCount
+        self.externalCount = externalCount
+        self.rangeCount = rangeCount
+        self.lastSwitchAt = lastSwitchAt
+        self.lastFromEmail = lastFromEmail
+        self.lastToEmail = lastToEmail
+    }
+
+    enum CodingKeys: String, CodingKey {
+        case totalCount = "total_count"
+        case manualCount = "manual_count"
+        case autoCount = "auto_count"
+        case externalCount = "external_count"
+        case rangeCount = "range_count"
+        case lastSwitchAt = "last_switch_at"
+        case lastFromEmail = "last_from_email"
+        case lastToEmail = "last_to_email"
+    }
+
+    public init(from decoder: Decoder) throws {
+        let c = try decoder.container(keyedBy: CodingKeys.self)
+        self.totalCount = try c.decodeIfPresent(Int.self, forKey: .totalCount) ?? 0
+        self.manualCount = try c.decodeIfPresent(Int.self, forKey: .manualCount) ?? 0
+        self.autoCount = try c.decodeIfPresent(Int.self, forKey: .autoCount) ?? 0
+        self.externalCount = try c.decodeIfPresent(Int.self, forKey: .externalCount) ?? 0
+        self.rangeCount = try c.decodeIfPresent(Int.self, forKey: .rangeCount) ?? 0
+        self.lastSwitchAt = try c.decodeIfPresent(Int64.self, forKey: .lastSwitchAt)
+        self.lastFromEmail = try c.decodeIfPresent(String.self, forKey: .lastFromEmail)
+        self.lastToEmail = try c.decodeIfPresent(String.self, forKey: .lastToEmail)
+    }
+}
+
+public struct QuotaResetStats: Codable, Sendable, Equatable {
+    public let totalCount: Int
+    public let scheduledCount: Int
+    public let bonusCount: Int
+    public let reboundCount: Int
+    public let rangeCount: Int
+    public let lastResetAt: Int64?
+
+    public static let empty = QuotaResetStats()
+
+    public init(
+        totalCount: Int = 0,
+        scheduledCount: Int = 0,
+        bonusCount: Int = 0,
+        reboundCount: Int = 0,
+        rangeCount: Int = 0,
+        lastResetAt: Int64? = nil
+    ) {
+        self.totalCount = totalCount
+        self.scheduledCount = scheduledCount
+        self.bonusCount = bonusCount
+        self.reboundCount = reboundCount
+        self.rangeCount = rangeCount
+        self.lastResetAt = lastResetAt
+    }
+
+    enum CodingKeys: String, CodingKey {
+        case totalCount = "total_count"
+        case scheduledCount = "scheduled_count"
+        case bonusCount = "bonus_count"
+        case reboundCount = "rebound_count"
+        case rangeCount = "range_count"
+        case lastResetAt = "last_reset_at"
+    }
+
+    public init(from decoder: Decoder) throws {
+        let c = try decoder.container(keyedBy: CodingKeys.self)
+        self.totalCount = try c.decodeIfPresent(Int.self, forKey: .totalCount) ?? 0
+        self.scheduledCount = try c.decodeIfPresent(Int.self, forKey: .scheduledCount) ?? 0
+        self.bonusCount = try c.decodeIfPresent(Int.self, forKey: .bonusCount) ?? 0
+        self.reboundCount = try c.decodeIfPresent(Int.self, forKey: .reboundCount) ?? 0
+        self.rangeCount = try c.decodeIfPresent(Int.self, forKey: .rangeCount) ?? 0
+        self.lastResetAt = try c.decodeIfPresent(Int64.self, forKey: .lastResetAt)
+    }
+}
+
+public struct AccountModelUsageStats: Codable, Sendable, Equatable, Identifiable {
+    public var id: String { "\(pool ?? "")|\(model)" }
+    public let model: String
+    public let pool: String?
+    public let totalTokens: Int64
+    public let inputTokens: Int64
+    public let outputTokens: Int64
+    public let cacheReadTokens: Int64
+    public let thinkingTokens: Int64
+    public let steps: Int
+    public let costUsd: Double
+
+    public init(
+        model: String,
+        pool: String? = nil,
+        totalTokens: Int64 = 0,
+        inputTokens: Int64 = 0,
+        outputTokens: Int64 = 0,
+        cacheReadTokens: Int64 = 0,
+        thinkingTokens: Int64 = 0,
+        steps: Int = 0,
+        costUsd: Double = 0
+    ) {
+        self.model = model
+        self.pool = pool
+        self.totalTokens = totalTokens
+        self.inputTokens = inputTokens
+        self.outputTokens = outputTokens
+        self.cacheReadTokens = cacheReadTokens
+        self.thinkingTokens = thinkingTokens
+        self.steps = steps
+        self.costUsd = costUsd
+    }
+
+    enum CodingKeys: String, CodingKey {
+        case model, pool, steps
+        case totalTokens = "total_tokens"
+        case inputTokens = "input_tokens"
+        case outputTokens = "output_tokens"
+        case cacheReadTokens = "cache_read_tokens"
+        case thinkingTokens = "thinking_tokens"
+        case costUsd = "cost_usd"
+    }
+
+    public init(from decoder: Decoder) throws {
+        let c = try decoder.container(keyedBy: CodingKeys.self)
+        self.model = try c.decodeIfPresent(String.self, forKey: .model) ?? "unknown"
+        self.pool = try c.decodeIfPresent(String.self, forKey: .pool)
+        self.totalTokens = try c.decodeIfPresent(Int64.self, forKey: .totalTokens) ?? 0
+        self.inputTokens = try c.decodeIfPresent(Int64.self, forKey: .inputTokens) ?? 0
+        self.outputTokens = try c.decodeIfPresent(Int64.self, forKey: .outputTokens) ?? 0
+        self.cacheReadTokens = try c.decodeIfPresent(Int64.self, forKey: .cacheReadTokens) ?? 0
+        self.thinkingTokens = try c.decodeIfPresent(Int64.self, forKey: .thinkingTokens) ?? 0
+        self.steps = try c.decodeIfPresent(Int.self, forKey: .steps) ?? 0
+        self.costUsd = try c.decodeIfPresent(Double.self, forKey: .costUsd) ?? 0
+    }
+}
+
+public struct BucketQuotaUsageStats: Codable, Sendable, Equatable, Identifiable {
+    public var id: String { bucket }
+    public let bucket: String
+    public let pool: String?
+    public let quotaPctConsumed: Double
+    public let tokensConsumed: Int64
+    public let inputTokens: Int64
+    public let outputTokens: Int64
+    public let cacheReadTokens: Int64
+    public let thinkingTokens: Int64
+    public let steps: Int
+    public let tokensPer1Pct: Int64?
+    public let calibratedTotalTokens: Int64?
+    public let resetCount: Int
+
+    public init(
+        bucket: String,
+        pool: String? = nil,
+        quotaPctConsumed: Double = 0,
+        tokensConsumed: Int64 = 0,
+        inputTokens: Int64 = 0,
+        outputTokens: Int64 = 0,
+        cacheReadTokens: Int64 = 0,
+        thinkingTokens: Int64 = 0,
+        steps: Int = 0,
+        tokensPer1Pct: Int64? = nil,
+        calibratedTotalTokens: Int64? = nil,
+        resetCount: Int = 0
+    ) {
+        self.bucket = bucket
+        self.pool = pool
+        self.quotaPctConsumed = quotaPctConsumed
+        self.tokensConsumed = tokensConsumed
+        self.inputTokens = inputTokens
+        self.outputTokens = outputTokens
+        self.cacheReadTokens = cacheReadTokens
+        self.thinkingTokens = thinkingTokens
+        self.steps = steps
+        self.tokensPer1Pct = tokensPer1Pct
+        self.calibratedTotalTokens = calibratedTotalTokens
+        self.resetCount = resetCount
+    }
+
+    public var displayLabel: String {
+        Self.displayLabel(for: bucket)
+    }
+
+    public static func displayLabel(for rawBucket: String) -> String {
+        switch rawBucket {
+        case "gemini_5h": return "Gemini 5h"
+        case "gemini_weekly": return String(localized: "Gemini 周额度")
+        case "claude_5h": return "Claude 5h"
+        case "claude_weekly": return String(localized: "Claude 周额度")
+        case "gemini_4_argon": return "Argon"
+        default: return rawBucket
+        }
+    }
+
+    public var effectiveTokensPer1Pct: Int64? {
+        if let v = tokensPer1Pct, v > 0 { return v }
+        if quotaPctConsumed >= 0.05 && tokensConsumed > 0 {
+            return Int64((Double(tokensConsumed) / quotaPctConsumed).rounded())
+        }
+        return nil
+    }
+
+    public static let canonicalOrder: [String] = [
+        "gemini_5h",
+        "gemini_weekly",
+        "claude_5h",
+        "claude_weekly",
+        "gemini_4_argon"
+    ]
+
+    public var canonicalSortIndex: Int {
+        Self.canonicalOrder.firstIndex(of: bucket) ?? Self.canonicalOrder.count
+    }
+
+    enum CodingKeys: String, CodingKey {
+        case bucket, pool, steps
+        case quotaPctConsumed = "quota_pct_consumed"
+        case tokensConsumed = "tokens_consumed"
+        case inputTokens = "input_tokens"
+        case outputTokens = "output_tokens"
+        case cacheReadTokens = "cache_read_tokens"
+        case thinkingTokens = "thinking_tokens"
+        case tokensPer1Pct = "tokens_per_1pct"
+        case calibratedTotalTokens = "calibrated_total_tokens"
+        case resetCount = "reset_count"
+    }
+
+    public init(from decoder: Decoder) throws {
+        let c = try decoder.container(keyedBy: CodingKeys.self)
+        self.bucket = try c.decodeIfPresent(String.self, forKey: .bucket) ?? "unknown"
+        self.pool = try c.decodeIfPresent(String.self, forKey: .pool)
+        self.quotaPctConsumed = try c.decodeIfPresent(Double.self, forKey: .quotaPctConsumed) ?? 0
+        self.tokensConsumed = try c.decodeIfPresent(Int64.self, forKey: .tokensConsumed) ?? 0
+        self.inputTokens = try c.decodeIfPresent(Int64.self, forKey: .inputTokens) ?? 0
+        self.outputTokens = try c.decodeIfPresent(Int64.self, forKey: .outputTokens) ?? 0
+        self.cacheReadTokens = try c.decodeIfPresent(Int64.self, forKey: .cacheReadTokens) ?? 0
+        self.thinkingTokens = try c.decodeIfPresent(Int64.self, forKey: .thinkingTokens) ?? 0
+        self.steps = try c.decodeIfPresent(Int.self, forKey: .steps) ?? 0
+        self.tokensPer1Pct = try c.decodeIfPresent(Int64.self, forKey: .tokensPer1Pct)
+        self.calibratedTotalTokens = try c.decodeIfPresent(Int64.self, forKey: .calibratedTotalTokens)
+        self.resetCount = try c.decodeIfPresent(Int.self, forKey: .resetCount) ?? 0
+    }
+}
+
+public struct AccountUsageSummary: Codable, Sendable, Equatable, Identifiable {
+    public var id: String {
+        if !accountKey.isEmpty { return accountKey }
+        if let email = accountEmail, !email.isEmpty { return email }
+        if let aid = accountId, !aid.isEmpty { return aid }
+        return "unattributed"
+    }
+    public let accountKey: String
+    public let accountId: String?
+    public let accountEmail: String?
+    public let totalTokens: Int64
+    public let inputTokens: Int64
+    public let outputTokens: Int64
+    public let cacheReadTokens: Int64
+    public let thinkingTokens: Int64
+    public let steps: Int
+    public let costUsd: Double
+    public let totalQuotaPct: Double
+    public let resetCount: Int
+    public let switchInCount: Int
+    public let switchOutCount: Int
+    public let activeDays: Int
+    public let models: [AccountModelUsageStats]
+    public let buckets: [BucketQuotaUsageStats]
+
+    public init(
+        accountKey: String,
+        accountId: String? = nil,
+        accountEmail: String? = nil,
+        totalTokens: Int64 = 0,
+        inputTokens: Int64 = 0,
+        outputTokens: Int64 = 0,
+        cacheReadTokens: Int64 = 0,
+        thinkingTokens: Int64 = 0,
+        steps: Int = 0,
+        costUsd: Double = 0,
+        totalQuotaPct: Double = 0,
+        resetCount: Int = 0,
+        switchInCount: Int = 0,
+        switchOutCount: Int = 0,
+        activeDays: Int = 0,
+        models: [AccountModelUsageStats] = [],
+        buckets: [BucketQuotaUsageStats] = []
+    ) {
+        self.accountKey = accountKey
+        self.accountId = accountId
+        self.accountEmail = accountEmail
+        self.totalTokens = totalTokens
+        self.inputTokens = inputTokens
+        self.outputTokens = outputTokens
+        self.cacheReadTokens = cacheReadTokens
+        self.thinkingTokens = thinkingTokens
+        self.steps = steps
+        self.costUsd = costUsd
+        self.totalQuotaPct = totalQuotaPct
+        self.resetCount = resetCount
+        self.switchInCount = switchInCount
+        self.switchOutCount = switchOutCount
+        self.activeDays = activeDays
+        self.models = models
+        self.buckets = buckets
+    }
+
+    enum CodingKeys: String, CodingKey {
+        case steps, models, buckets
+        case accountKey = "account_key"
+        case accountId = "account_id"
+        case accountEmail = "account_email"
+        case totalTokens = "total_tokens"
+        case inputTokens = "input_tokens"
+        case outputTokens = "output_tokens"
+        case cacheReadTokens = "cache_read_tokens"
+        case thinkingTokens = "thinking_tokens"
+        case costUsd = "cost_usd"
+        case totalQuotaPct = "total_quota_pct"
+        case resetCount = "reset_count"
+        case switchInCount = "switch_in_count"
+        case switchOutCount = "switch_out_count"
+        case activeDays = "active_days"
+    }
+
+    public init(from decoder: Decoder) throws {
+        let c = try decoder.container(keyedBy: CodingKeys.self)
+        self.accountKey = try c.decodeIfPresent(String.self, forKey: .accountKey) ?? ""
+        self.accountId = try c.decodeIfPresent(String.self, forKey: .accountId)
+        self.accountEmail = try c.decodeIfPresent(String.self, forKey: .accountEmail)
+        self.totalTokens = try c.decodeIfPresent(Int64.self, forKey: .totalTokens) ?? 0
+        self.inputTokens = try c.decodeIfPresent(Int64.self, forKey: .inputTokens) ?? 0
+        self.outputTokens = try c.decodeIfPresent(Int64.self, forKey: .outputTokens) ?? 0
+        self.cacheReadTokens = try c.decodeIfPresent(Int64.self, forKey: .cacheReadTokens) ?? 0
+        self.thinkingTokens = try c.decodeIfPresent(Int64.self, forKey: .thinkingTokens) ?? 0
+        self.steps = try c.decodeIfPresent(Int.self, forKey: .steps) ?? 0
+        self.costUsd = try c.decodeIfPresent(Double.self, forKey: .costUsd) ?? 0
+        self.totalQuotaPct = try c.decodeIfPresent(Double.self, forKey: .totalQuotaPct) ?? 0
+        self.resetCount = try c.decodeIfPresent(Int.self, forKey: .resetCount) ?? 0
+        self.switchInCount = try c.decodeIfPresent(Int.self, forKey: .switchInCount) ?? 0
+        self.switchOutCount = try c.decodeIfPresent(Int.self, forKey: .switchOutCount) ?? 0
+        self.activeDays = try c.decodeIfPresent(Int.self, forKey: .activeDays) ?? 0
+        self.models = try c.decodeIfPresent([AccountModelUsageStats].self, forKey: .models) ?? []
+        self.buckets = try c.decodeIfPresent([BucketQuotaUsageStats].self, forKey: .buckets) ?? []
+    }
+}
+
+public struct DailyAccountUsageRecord: Codable, Sendable, Equatable, Identifiable {
+    public var id: String { "\(date)|\(accountKey)" }
+    public let date: String
+    public let accountKey: String
+    public let accountId: String?
+    public let accountEmail: String?
+    public let totalTokens: Int64
+    public let inputTokens: Int64
+    public let outputTokens: Int64
+    public let cacheReadTokens: Int64
+    public let thinkingTokens: Int64
+    public let steps: Int
+    public let costUsd: Double
+    public let models: [String: AccountModelUsageStats]?
+    public let buckets: [String: BucketQuotaUsageStats]?
+    public let updatedAtMs: Int64?
+
+    public init(
+        date: String,
+        accountKey: String,
+        accountId: String? = nil,
+        accountEmail: String? = nil,
+        totalTokens: Int64 = 0,
+        inputTokens: Int64 = 0,
+        outputTokens: Int64 = 0,
+        cacheReadTokens: Int64 = 0,
+        thinkingTokens: Int64 = 0,
+        steps: Int = 0,
+        costUsd: Double = 0,
+        models: [String: AccountModelUsageStats]? = nil,
+        buckets: [String: BucketQuotaUsageStats]? = nil,
+        updatedAtMs: Int64? = nil
+    ) {
+        self.date = date
+        self.accountKey = accountKey
+        self.accountId = accountId
+        self.accountEmail = accountEmail
+        self.totalTokens = totalTokens
+        self.inputTokens = inputTokens
+        self.outputTokens = outputTokens
+        self.cacheReadTokens = cacheReadTokens
+        self.thinkingTokens = thinkingTokens
+        self.steps = steps
+        self.costUsd = costUsd
+        self.models = models
+        self.buckets = buckets
+        self.updatedAtMs = updatedAtMs
+    }
+
+    enum CodingKeys: String, CodingKey {
+        case date, steps, models, buckets
+        case accountKey = "account_key"
+        case accountId = "account_id"
+        case accountEmail = "account_email"
+        case totalTokens = "total_tokens"
+        case inputTokens = "input_tokens"
+        case outputTokens = "output_tokens"
+        case cacheReadTokens = "cache_read_tokens"
+        case thinkingTokens = "thinking_tokens"
+        case costUsd = "cost_usd"
+        case updatedAtMs = "updated_at_ms"
+    }
+
+    public init(from decoder: Decoder) throws {
+        let c = try decoder.container(keyedBy: CodingKeys.self)
+        self.date = try c.decodeIfPresent(String.self, forKey: .date) ?? ""
+        self.accountKey = try c.decodeIfPresent(String.self, forKey: .accountKey) ?? ""
+        self.accountId = try c.decodeIfPresent(String.self, forKey: .accountId)
+        self.accountEmail = try c.decodeIfPresent(String.self, forKey: .accountEmail)
+        self.totalTokens = try c.decodeIfPresent(Int64.self, forKey: .totalTokens) ?? 0
+        self.inputTokens = try c.decodeIfPresent(Int64.self, forKey: .inputTokens) ?? 0
+        self.outputTokens = try c.decodeIfPresent(Int64.self, forKey: .outputTokens) ?? 0
+        self.cacheReadTokens = try c.decodeIfPresent(Int64.self, forKey: .cacheReadTokens) ?? 0
+        self.thinkingTokens = try c.decodeIfPresent(Int64.self, forKey: .thinkingTokens) ?? 0
+        self.steps = try c.decodeIfPresent(Int.self, forKey: .steps) ?? 0
+        self.costUsd = try c.decodeIfPresent(Double.self, forKey: .costUsd) ?? 0
+        self.models = try c.decodeIfPresent([String: AccountModelUsageStats].self, forKey: .models)
+        self.buckets = try c.decodeIfPresent([String: BucketQuotaUsageStats].self, forKey: .buckets)
+        self.updatedAtMs = try c.decodeIfPresent(Int64.self, forKey: .updatedAtMs)
+    }
+}
+
+public struct AccountSwitchEvent: Codable, Sendable, Equatable, Identifiable {
+    public let id: String
+    public let timestampMs: Int64
+    public let fromAccountId: String?
+    public let fromEmail: String?
+    public let toAccountId: String?
+    public let toEmail: String?
+    public let trigger: String
+    public let reason: String?
+    public let targetBucket: String?
+    public let fromRemainingPct: Double?
+    public let toRemainingPct: Double?
+    public let switchIndex: Int
+
+    public init(
+        id: String,
+        timestampMs: Int64,
+        fromAccountId: String? = nil,
+        fromEmail: String? = nil,
+        toAccountId: String? = nil,
+        toEmail: String? = nil,
+        trigger: String = "manual",
+        reason: String? = nil,
+        targetBucket: String? = nil,
+        fromRemainingPct: Double? = nil,
+        toRemainingPct: Double? = nil,
+        switchIndex: Int = 0
+    ) {
+        self.id = id
+        self.timestampMs = timestampMs
+        self.fromAccountId = fromAccountId
+        self.fromEmail = fromEmail
+        self.toAccountId = toAccountId
+        self.toEmail = toEmail
+        self.trigger = trigger
+        self.reason = reason
+        self.targetBucket = targetBucket
+        self.fromRemainingPct = fromRemainingPct
+        self.toRemainingPct = toRemainingPct
+        self.switchIndex = switchIndex
+    }
+
+    public var timestampDate: Date {
+        let seconds = timestampMs >= 10_000_000_000 ? Double(timestampMs) / 1000.0 : Double(timestampMs)
+        return Date(timeIntervalSince1970: seconds)
+    }
+
+    enum CodingKeys: String, CodingKey {
+        case id, trigger, reason
+        case timestampMs = "timestamp_ms"
+        case fromAccountId = "from_account_id"
+        case fromEmail = "from_email"
+        case toAccountId = "to_account_id"
+        case toEmail = "to_email"
+        case targetBucket = "target_bucket"
+        case fromRemainingPct = "from_remaining_pct"
+        case toRemainingPct = "to_remaining_pct"
+        case switchIndex = "switch_index"
+    }
+
+    public init(from decoder: Decoder) throws {
+        let c = try decoder.container(keyedBy: CodingKeys.self)
+        let ts = try c.decodeIfPresent(Int64.self, forKey: .timestampMs) ?? 0
+        let idx = try c.decodeIfPresent(Int.self, forKey: .switchIndex) ?? 0
+        let toEm = try c.decodeIfPresent(String.self, forKey: .toEmail)
+        let rawId = try c.decodeIfPresent(String.self, forKey: .id) ?? ""
+        self.id = rawId.isEmpty ? "sw-\(ts)-\(idx)-\(toEm ?? "")" : rawId
+        self.timestampMs = ts
+        self.fromAccountId = try c.decodeIfPresent(String.self, forKey: .fromAccountId)
+        self.fromEmail = try c.decodeIfPresent(String.self, forKey: .fromEmail)
+        self.toAccountId = try c.decodeIfPresent(String.self, forKey: .toAccountId)
+        self.toEmail = toEm
+        self.trigger = try c.decodeIfPresent(String.self, forKey: .trigger) ?? "manual"
+        self.reason = try c.decodeIfPresent(String.self, forKey: .reason)
+        self.targetBucket = try c.decodeIfPresent(String.self, forKey: .targetBucket)
+        self.fromRemainingPct = try c.decodeIfPresent(Double.self, forKey: .fromRemainingPct)
+        self.toRemainingPct = try c.decodeIfPresent(Double.self, forKey: .toRemainingPct)
+        self.switchIndex = idx
+    }
+}
+
+public struct QuotaResetEvent: Codable, Sendable, Equatable, Identifiable {
+    public let id: String
+    public let timestampMs: Int64
+    public let accountId: String?
+    public let accountEmail: String?
+    public let bucket: String
+    public let resetKind: String
+    public let beforePct: Double
+    public let afterPct: Double
+    public let prevResetTime: String?
+    public let newResetTime: String?
+    public let priorWindowUsedPct: Double
+    public let priorWindowTokens: Int64
+    public let priorWindowInput: Int64
+    public let priorWindowOutput: Int64
+    public let priorWindowCache: Int64
+    public let priorWindowSteps: Int
+
+    public init(
+        id: String,
+        timestampMs: Int64,
+        accountId: String? = nil,
+        accountEmail: String? = nil,
+        bucket: String,
+        resetKind: String = "scheduled",
+        beforePct: Double = 0,
+        afterPct: Double = 100,
+        prevResetTime: String? = nil,
+        newResetTime: String? = nil,
+        priorWindowUsedPct: Double = 0,
+        priorWindowTokens: Int64 = 0,
+        priorWindowInput: Int64 = 0,
+        priorWindowOutput: Int64 = 0,
+        priorWindowCache: Int64 = 0,
+        priorWindowSteps: Int = 0
+    ) {
+        self.id = id
+        self.timestampMs = timestampMs
+        self.accountId = accountId
+        self.accountEmail = accountEmail
+        self.bucket = bucket
+        self.resetKind = resetKind
+        self.beforePct = beforePct
+        self.afterPct = afterPct
+        self.prevResetTime = prevResetTime
+        self.newResetTime = newResetTime
+        self.priorWindowUsedPct = priorWindowUsedPct
+        self.priorWindowTokens = priorWindowTokens
+        self.priorWindowInput = priorWindowInput
+        self.priorWindowOutput = priorWindowOutput
+        self.priorWindowCache = priorWindowCache
+        self.priorWindowSteps = priorWindowSteps
+    }
+
+    public var timestampDate: Date {
+        let seconds = timestampMs >= 10_000_000_000 ? Double(timestampMs) / 1000.0 : Double(timestampMs)
+        return Date(timeIntervalSince1970: seconds)
+    }
+
+    enum CodingKeys: String, CodingKey {
+        case id, bucket
+        case timestampMs = "timestamp_ms"
+        case accountId = "account_id"
+        case accountEmail = "account_email"
+        case resetKind = "reset_kind"
+        case beforePct = "before_pct"
+        case afterPct = "after_pct"
+        case prevResetTime = "prev_reset_time"
+        case newResetTime = "new_reset_time"
+        case priorWindowUsedPct = "prior_window_used_pct"
+        case priorWindowTokens = "prior_window_tokens"
+        case priorWindowInput = "prior_window_input"
+        case priorWindowOutput = "prior_window_output"
+        case priorWindowCache = "prior_window_cache"
+        case priorWindowSteps = "prior_window_steps"
+    }
+
+    public init(from decoder: Decoder) throws {
+        let c = try decoder.container(keyedBy: CodingKeys.self)
+        let ts = try c.decodeIfPresent(Int64.self, forKey: .timestampMs) ?? 0
+        let bkt = try c.decodeIfPresent(String.self, forKey: .bucket) ?? "unknown"
+        let em = try c.decodeIfPresent(String.self, forKey: .accountEmail)
+        let rawId = try c.decodeIfPresent(String.self, forKey: .id) ?? ""
+        self.id = rawId.isEmpty ? "rst-\(ts)-\(bkt)-\(em ?? "")" : rawId
+        self.timestampMs = ts
+        self.accountId = try c.decodeIfPresent(String.self, forKey: .accountId)
+        self.accountEmail = em
+        self.bucket = bkt
+        self.resetKind = try c.decodeIfPresent(String.self, forKey: .resetKind) ?? "scheduled"
+        self.beforePct = try c.decodeIfPresent(Double.self, forKey: .beforePct) ?? 0
+        self.afterPct = try c.decodeIfPresent(Double.self, forKey: .afterPct) ?? 0
+        self.prevResetTime = try c.decodeIfPresent(String.self, forKey: .prevResetTime)
+        self.newResetTime = try c.decodeIfPresent(String.self, forKey: .newResetTime)
+        self.priorWindowUsedPct = try c.decodeIfPresent(Double.self, forKey: .priorWindowUsedPct) ?? 0
+        self.priorWindowTokens = try c.decodeIfPresent(Int64.self, forKey: .priorWindowTokens) ?? 0
+        self.priorWindowInput = try c.decodeIfPresent(Int64.self, forKey: .priorWindowInput) ?? 0
+        self.priorWindowOutput = try c.decodeIfPresent(Int64.self, forKey: .priorWindowOutput) ?? 0
+        self.priorWindowCache = try c.decodeIfPresent(Int64.self, forKey: .priorWindowCache) ?? 0
+        self.priorWindowSteps = try c.decodeIfPresent(Int.self, forKey: .priorWindowSteps) ?? 0
+    }
+}
+
+public struct CockpitAnalyticsResponse: Codable, Sendable, Equatable {
+    public let range: String
+    public let accountFilter: String?
+    public let updatedAt: Int64
+    public let summary: AnalyticsSummary
+    public let switchStats: AccountSwitchStats
+    public let resetStats: QuotaResetStats
+    public let accounts: [AccountUsageSummary]
+    public let buckets: [BucketQuotaUsageStats]
+    public let daily: [DailyAccountUsageRecord]
+    public let switches: [AccountSwitchEvent]
+    public let resets: [QuotaResetEvent]
+
+    public init(
+        range: String = "7d",
+        accountFilter: String? = nil,
+        updatedAt: Int64 = 0,
+        summary: AnalyticsSummary = .empty,
+        switchStats: AccountSwitchStats = .empty,
+        resetStats: QuotaResetStats = .empty,
+        accounts: [AccountUsageSummary] = [],
+        buckets: [BucketQuotaUsageStats] = [],
+        daily: [DailyAccountUsageRecord] = [],
+        switches: [AccountSwitchEvent] = [],
+        resets: [QuotaResetEvent] = []
+    ) {
+        self.range = range
+        self.accountFilter = accountFilter
+        self.updatedAt = updatedAt
+        self.summary = summary
+        self.switchStats = switchStats
+        self.resetStats = resetStats
+        self.accounts = accounts
+        self.buckets = buckets
+        self.daily = daily
+        self.switches = switches
+        self.resets = resets
+    }
+
+    public var updatedAtDate: Date {
+        let seconds = updatedAt >= 10_000_000_000 ? Double(updatedAt) / 1000.0 : Double(updatedAt)
+        return Date(timeIntervalSince1970: seconds)
+    }
+
+    enum CodingKeys: String, CodingKey {
+        case range, summary, accounts, buckets, daily, switches, resets
+        case accountFilter = "account_filter"
+        case updatedAt = "updated_at"
+        case switchStats = "switch_stats"
+        case resetStats = "reset_stats"
+    }
+
+    public init(from decoder: Decoder) throws {
+        let c = try decoder.container(keyedBy: CodingKeys.self)
+        self.range = try c.decodeIfPresent(String.self, forKey: .range) ?? "7d"
+        self.accountFilter = try c.decodeIfPresent(String.self, forKey: .accountFilter)
+        self.updatedAt = try c.decodeIfPresent(Int64.self, forKey: .updatedAt) ?? 0
+        self.summary = try c.decodeIfPresent(AnalyticsSummary.self, forKey: .summary) ?? .empty
+        self.switchStats = try c.decodeIfPresent(AccountSwitchStats.self, forKey: .switchStats) ?? .empty
+        self.resetStats = try c.decodeIfPresent(QuotaResetStats.self, forKey: .resetStats) ?? .empty
+        self.accounts = try c.decodeIfPresent([AccountUsageSummary].self, forKey: .accounts) ?? []
+        self.buckets = try c.decodeIfPresent([BucketQuotaUsageStats].self, forKey: .buckets) ?? []
+        self.daily = try c.decodeIfPresent([DailyAccountUsageRecord].self, forKey: .daily) ?? []
+        self.switches = try c.decodeIfPresent([AccountSwitchEvent].self, forKey: .switches) ?? []
+        self.resets = try c.decodeIfPresent([QuotaResetEvent].self, forKey: .resets) ?? []
+    }
+}

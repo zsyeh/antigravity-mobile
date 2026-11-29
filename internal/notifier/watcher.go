@@ -314,7 +314,7 @@ func (w *Watcher) run(ctx context.Context) {
 			}
 			w.cleanupKnownSessions()
 		case <-sumWake:
-			if wait := 80*time.Millisecond - time.Since(lastReactiveScan); wait > 0 {
+			if wait := 300*time.Millisecond - time.Since(lastReactiveScan); wait > 0 {
 				select {
 				case <-ctx.Done():
 					return
@@ -608,9 +608,18 @@ func (w *Watcher) scanOnceWithMaxAge(summaryMaxAge time.Duration) int {
 	}
 
 	// 3. Pass 2: bounded concurrent FetchTrajectoryDetails (cap = 4)
+	// Use a short maxAge (250ms) for explicit fresh scans (maxAge==0) or when status/stepCount changed,
+	// and a calmer 1500ms cache reuse during steady reactive-wake streaming to avoid hammering
+	// language_server with 10-50MB trajectory deserializations 4x/sec.
+	jobMaxAge := func(j watcherDetailJob) time.Duration {
+		if summaryMaxAge == 0 || !j.existed || j.status != j.prevStatus || j.steps != j.prevSteps {
+			return 250 * time.Millisecond
+		}
+		return 1500 * time.Millisecond
+	}
 	results := make([]watcherDetailResult, len(jobs))
 	if len(jobs) == 1 {
-		d, fErr := w.proxy.FetchTrajectoryDetails(jobs[0].id, 250*time.Millisecond)
+		d, fErr := w.proxy.FetchTrajectoryDetails(jobs[0].id, jobMaxAge(jobs[0]))
 		results[0] = watcherDetailResult{details: d, err: fErr}
 	} else {
 		sem := make(chan struct{}, watcherDetailFetchConcurrency)
@@ -621,7 +630,7 @@ func (w *Watcher) scanOnceWithMaxAge(summaryMaxAge time.Duration) int {
 				defer wg.Done()
 				sem <- struct{}{}
 				defer func() { <-sem }()
-				d, fErr := w.proxy.FetchTrajectoryDetails(jobs[i].id, 250*time.Millisecond)
+				d, fErr := w.proxy.FetchTrajectoryDetails(jobs[i].id, jobMaxAge(jobs[i]))
 				results[i] = watcherDetailResult{details: d, err: fErr}
 			}(idx)
 		}

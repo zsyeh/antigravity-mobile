@@ -152,10 +152,18 @@ extension ChatView {
             }
         }
         .sheet(isPresented: $showDraftWorkspaceSwitcher) {
-            NewConversationSheet(onSelectProject: { project in
-                viewModel.switchDraftProject(project)
-                showDraftWorkspaceSwitcher = false
-            })
+            NewConversationSheet(
+                onSelectProject: { project in
+                    viewModel.switchDraftProject(project)
+                    showDraftWorkspaceSwitcher = false
+                },
+                onStartChatInFolder: { folder in
+                    if let draftId = viewModel.originDraftId, !draftId.isEmpty {
+                        ConversationFolderStore.shared.bindDraftToFolder(draftId: draftId, folderId: folder.id)
+                    }
+                    showDraftWorkspaceSwitcher = false
+                }
+            )
             .presentationDragIndicator(.visible)
         }
     }
@@ -892,6 +900,7 @@ extension ChatView {
             isActive: isActive,
             isActivePlan: isActivePlan,
             isScheduledTaskPrompt: viewModel.isScheduledTaskPromptMessage(message),
+            isSealedForUndo: viewModel.isSealedMessage(message),
             isHighlighted: isHighlighted,
             canRevert: canRevert,
             canExport: canExport,
@@ -1434,6 +1443,7 @@ private struct EquatableMessageRow: View, Equatable {
     let isActive: Bool
     let isActivePlan: Bool
     let isScheduledTaskPrompt: Bool
+    let isSealedForUndo: Bool
     let isHighlighted: Bool
     let canRevert: Bool
     let canExport: Bool
@@ -1459,6 +1469,7 @@ private struct EquatableMessageRow: View, Equatable {
             && lhs.isActive == rhs.isActive
             && lhs.isActivePlan == rhs.isActivePlan
             && lhs.isScheduledTaskPrompt == rhs.isScheduledTaskPrompt
+            && lhs.isSealedForUndo == rhs.isSealedForUndo
             && lhs.isHighlighted == rhs.isHighlighted
             && lhs.canRevert == rhs.canRevert
             && lhs.canExport == rhs.canExport
@@ -1474,6 +1485,7 @@ private struct EquatableMessageRow: View, Equatable {
                 isActivePlan: isActivePlan,
                 isStreaming: streaming,
                 isScheduledTaskPrompt: isScheduledTaskPrompt,
+                isSealedForUndo: isSealedForUndo,
                 onUndo: canRevert ? onUndo : nil,
                 onExportMarkdown: canExport ? onExportMarkdown : nil,
                 onCompact: onCompact,

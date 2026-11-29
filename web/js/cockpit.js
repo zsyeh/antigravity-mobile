@@ -1181,6 +1181,7 @@ function renderTokenHistory(data) {
   if (cliEl) cliEl.textContent = `CLI 端: ${formatTokensCompact(s.cli_tokens)} (${cliPct}%)`;
 
   renderHeatmap(data.daily_matrix || []);
+  fetchAndRenderCockpitAnalytics();
   if (typeof window.refreshNewChatLaunchpad === "function") {
     window.refreshNewChatLaunchpad();
   }
@@ -1338,4 +1339,154 @@ function renderInspector(rec) {
       });
     }
   }
+}
+
+let cockpitAnalyticsRange = "7d";
+
+async function fetchAndRenderCockpitAnalytics(rangeKey) {
+  const container = document.getElementById("cockpit-analytics-container");
+  if (!container) return;
+  if (rangeKey) cockpitAnalyticsRange = rangeKey;
+  const r = cockpitAnalyticsRange || "7d";
+  try {
+    const resp = await fetch(`/api/v1/cockpit/analytics?range=${encodeURIComponent(r)}&limit=15`);
+    if (!resp.ok) return;
+    const data = await resp.json();
+    renderCockpitAnalytics(container, data);
+  } catch (err) {
+    console.warn("[Analytics] fetch failed:", err);
+  }
+}
+
+function renderCockpitAnalytics(container, data) {
+  if (!container || !data) return;
+  const sum = data.summary || {};
+  const sw = data.switch_stats || {};
+  const rs = data.reset_stats || {};
+  const buckets = Array.isArray(data.buckets) ? data.buckets : [];
+  const switches = Array.isArray(data.switches) ? data.switches : [];
+  const resets = Array.isArray(data.resets) ? data.resets : [];
+  const masked = typeof isCockpitEmailMasked !== "undefined" && isCockpitEmailMasked;
+  const fmtMail = (e) => {
+    if (!e) return "--";
+    return masked && typeof maskEmail === "function" ? maskEmail(e) : e;
+  };
+  const fmtTs = (ms) => {
+    if (!ms) return "";
+    const d = new Date(ms >= 1e11 ? ms : ms * 1000);
+    if (Number.isNaN(d.getTime())) return "";
+    const mm = String(d.getMonth() + 1).padStart(2, "0");
+    const dd = String(d.getDate()).padStart(2, "0");
+    const hh = String(d.getHours()).padStart(2, "0");
+    const mi = String(d.getMinutes()).padStart(2, "0");
+    return `${mm}-${dd} ${hh}:${mi}`;
+  };
+  const triggerLabel = (t) => (t === "auto" ? "自动" : t === "external" ? "外部" : "手动");
+  const resetKindLabel = (k) => (k === "bonus_early" ? "福利提前重置" : k === "rebound" ? "额度回弹" : "周期重置");
+
+  const ranges = [
+    { id: "today", label: "今日" },
+    { id: "7d", label: "7天" },
+    { id: "30d", label: "30天" },
+    { id: "all", label: "全部" },
+  ];
+
+  const rangePills = ranges
+    .map(
+      (item) =>
+        `<button type="button" class="analytics-range-pill${cockpitAnalyticsRange === item.id ? " active" : ""}" data-analytics-range="${item.id}">${item.label}</button>`
+    )
+    .join("");
+
+  const bucketsHtml = buckets.length
+    ? buckets
+        .map((b) => {
+          const pct = Number(b.quota_pct_consumed || 0).toFixed(1);
+          const toks = formatTokensCompact(b.tokens_consumed || 0);
+          const per1 = b.tokens_per_1pct ? ` · ~${formatTokensCompact(b.tokens_per_1pct)}/1%` : "";
+          return `
+            <div class="analytics-list-row">
+              <span class="analytics-row-main" data-i18n-skip="1">${escapeHtml(b.bucket || "unknown")}</span>
+              <span class="analytics-row-sub">${escapeHtml(toks)} · 消耗 ${pct}%${escapeHtml(per1)}</span>
+            </div>`;
+        })
+        .join("")
+    : `<div class="analytics-empty">当前时间段暂无额度消耗记录</div>`;
+
+  const switchesHtml = switches.length
+    ? switches
+        .slice(0, 8)
+        .map(
+          (ev) => `
+            <div class="analytics-list-row">
+              <div class="analytics-row-main">
+                <span class="analytics-badge is-${escapeHtml(ev.trigger || "manual")}">${triggerLabel(ev.trigger)}</span>
+                <span data-i18n-skip="1">${escapeHtml(fmtMail(ev.from_email))} → ${escapeHtml(fmtMail(ev.to_email))}</span>
+              </div>
+              <span class="analytics-row-time">${escapeHtml(fmtTs(ev.timestamp_ms))}</span>
+            </div>`
+        )
+        .join("")
+    : `<div class="analytics-empty">暂无账号切换记录</div>`;
+
+  const resetsHtml = resets.length
+    ? resets
+        .slice(0, 8)
+        .map(
+          (ev) => `
+            <div class="analytics-list-row">
+              <div class="analytics-row-main">
+                <span class="analytics-badge is-reset">${resetKindLabel(ev.reset_kind)}</span>
+                <span data-i18n-skip="1">${escapeHtml(ev.bucket || "")} (${Math.round(ev.before_pct || 0)}% → ${Math.round(ev.after_pct || 0)}%)</span>
+              </div>
+              <span class="analytics-row-time">${escapeHtml(fmtTs(ev.timestamp_ms))}</span>
+            </div>`
+        )
+        .join("")
+    : `<div class="analytics-empty">暂无额度重置记录</div>`;
+
+  container.innerHTML = `
+    <div class="analytics-header-row">
+      <div class="analytics-title">切号 · Token/额度消耗 · 重置统计</div>
+      <div class="analytics-range-group">${rangePills}</div>
+    </div>
+    <div class="analytics-kpi-grid">
+      <div class="analytics-kpi-card">
+        <div class="analytics-kpi-label">账号切换次数</div>
+        <div class="analytics-kpi-val">${sw.range_count ?? sum.total_switches ?? 0}</div>
+        <div class="analytics-kpi-sub">累计 ${sw.total_count ?? 0} (手动 ${sw.manual_count ?? 0} · 自动 ${sw.auto_count ?? 0})</div>
+      </div>
+      <div class="analytics-kpi-card">
+        <div class="analytics-kpi-label">实际 Token / 额度</div>
+        <div class="analytics-kpi-val">${formatTokensCompact(sum.total_tokens || 0)}</div>
+        <div class="analytics-kpi-sub">累计消耗 ${Number(sum.total_quota_pct || 0).toFixed(1)}% 额度</div>
+      </div>
+      <div class="analytics-kpi-card">
+        <div class="analytics-kpi-label">额度重置次数</div>
+        <div class="analytics-kpi-val">${rs.range_count ?? sum.total_resets ?? 0}</div>
+        <div class="analytics-kpi-sub">周期 ${rs.scheduled_count ?? 0} · 福利 ${rs.bonus_count ?? 0}</div>
+      </div>
+    </div>
+    <div class="analytics-subblock">
+      <div class="analytics-subblock-title">分桶 Token 与额度消耗</div>
+      ${bucketsHtml}
+    </div>
+    <div class="analytics-subblock">
+      <div class="analytics-subblock-title">最近账号切换记录</div>
+      ${switchesHtml}
+    </div>
+    <div class="analytics-subblock">
+      <div class="analytics-subblock-title">最近额度重置记录</div>
+      ${resetsHtml}
+    </div>
+  `;
+
+  container.querySelectorAll("[data-analytics-range]").forEach((btn) => {
+    btn.addEventListener("click", () => {
+      const target = btn.getAttribute("data-analytics-range");
+      if (target && target !== cockpitAnalyticsRange) {
+        fetchAndRenderCockpitAnalytics(target);
+      }
+    });
+  });
 }

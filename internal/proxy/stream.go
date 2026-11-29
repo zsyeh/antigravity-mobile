@@ -66,8 +66,9 @@ type StreamUpdatePayload struct {
 	ActiveFocus          string               `json:"activeFocus,omitempty"`
 	ActiveFocusStarted   string               `json:"activeFocusStartedAt,omitempty"`
 	ActivePlan           *StepPlanItem        `json:"activePlan,omitempty"`
-	LiveTextTranslations map[string]string    `json:"liveTextTranslations,omitempty"`
-	IsScheduledTask      bool                 `json:"isScheduledTask,omitempty"`
+	LiveTextTranslations  map[string]string    `json:"liveTextTranslations,omitempty"`
+	IsScheduledTask       bool                 `json:"isScheduledTask,omitempty"`
+	SealedBeforeStepIndex *int                 `json:"sealedBeforeStepIndex,omitempty"`
 
 	// Delta framing, only set for clients that connect with delta=1 (see streamDeltaState).
 	Delta      bool     `json:"delta,omitempty"`
@@ -641,6 +642,7 @@ func (p *Proxy) HandleCascadeStream(w http.ResponseWriter, r *http.Request) {
 			ActiveFocusStarted:      details.ActiveFocusStarted,
 			ActivePlan:              details.ActivePlan,
 			IsScheduledTask:         details.IsScheduledTask,
+			SealedBeforeStepIndex:   details.SealedBeforeStepIndex,
 		}
 
 		if !isMessagesOnly {

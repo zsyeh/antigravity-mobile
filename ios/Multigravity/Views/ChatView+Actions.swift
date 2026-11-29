@@ -90,6 +90,10 @@ extension ChatView {
     }
     
     func compressAndResizeImage(_ uiImage: UIImage) -> Data? {
+        Self.compressAndResizeImageOffMain(uiImage)
+    }
+
+    nonisolated static func compressAndResizeImageOffMain(_ uiImage: UIImage) -> Data? {
         let maxDim: CGFloat = 1600
         let size = uiImage.size
         let targetImage: UIImage
@@ -106,6 +110,36 @@ extension ChatView {
             targetImage = uiImage
         }
         return targetImage.jpegData(compressionQuality: 0.65)
+    }
+
+    func handlePastedImages(_ images: [UIImage]) {
+        guard !images.isEmpty else { return }
+        let remaining = max(0, ChatViewModel.maxDraftImages - viewModel.selectedImageData.count)
+        guard remaining > 0 else {
+            UINotificationFeedbackGenerator().notificationOccurred(.warning)
+            viewModel.attachmentNotice = String(localized: "最多可添加 \(ChatViewModel.maxDraftImages) 张图片")
+            return
+        }
+        let accepted = Array(images.prefix(remaining))
+        let didTruncate = images.count > remaining
+        let vm = viewModel
+        Task.detached(priority: .userInitiated) {
+            var datas: [Data] = []
+            datas.reserveCapacity(accepted.count)
+            for image in accepted {
+                if let data = Self.compressAndResizeImageOffMain(image) {
+                    datas.append(data)
+                }
+            }
+            await MainActor.run {
+                guard !datas.isEmpty else { return }
+                UIImpactFeedbackGenerator(style: .light).impactOccurred()
+                vm.appendDraftImages(datas)
+                if didTruncate {
+                    vm.attachmentNotice = String(localized: "最多可添加 \(ChatViewModel.maxDraftImages) 张图片")
+                }
+            }
+        }
     }
     
     func handleCapturedImage(_ uiImage: UIImage) {

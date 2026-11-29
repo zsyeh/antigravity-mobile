@@ -21,7 +21,25 @@ type trajectoryCacheEntry struct {
 	parsed    *TrajectoryDetails
 }
 
-const maxTrajCacheSize = 50 // Maximum number of cached trajectory entries to prevent unbounded memory growth
+const (
+	maxTrajCacheSize  = 50                // Maximum number of cached trajectory entries
+	maxTrajCacheBytes = 128 * 1024 * 1024 // Estimated memory budget (~128 MiB) to prevent 500MB+ RSS spikes
+)
+
+func estimateTrajEntryBytes(e *trajectoryCacheEntry) int64 {
+	if e == nil {
+		return 0
+	}
+	est := int64(len(e.rawJSON)) + 4096
+	if e.data != nil {
+		// Rough upper estimate per step (~6 KB avg including metadata/tool JSON/markdown)
+		est += int64(len(e.data.Trajectory.Steps)) * 6144
+	}
+	if e.parsed != nil {
+		est += int64(len(e.parsed.AllMessages)) * 2048
+	}
+	return est
+}
 
 // metadataCacheEntry caches the result of reading a .metadata.json file.
 type metadataCacheEntry struct {
@@ -328,28 +346,36 @@ func HasSyncedHistoricalTrajectories(port int) bool {
 	return port > 0 && port == defaultTrajCache.lastSyncedPort
 }
 
-// evictTrajCacheLocked removes the oldest entries when cache exceeds maxTrajCacheSize.
+// evictTrajCacheLocked removes the oldest entries when cache exceeds maxTrajCacheSize or maxTrajCacheBytes.
 // MUST be called while holding tc.trajCacheMu.
 // Uses sort-based batch removal: O(n log n) instead of O(n²).
 func (tc *TrajectoryCache) evictTrajCacheLocked() {
-	if len(tc.trajCache) <= maxTrajCacheSize {
+	var totalBytes int64
+	for _, v := range tc.trajCache {
+		totalBytes += estimateTrajEntryBytes(v)
+	}
+	if len(tc.trajCache) <= maxTrajCacheSize && totalBytes <= maxTrajCacheBytes {
 		return
 	}
 	type keyTime struct {
-		key string
-		t   time.Time
+		key   string
+		t     time.Time
+		bytes int64
 	}
 	items := make([]keyTime, 0, len(tc.trajCache))
 	for k, v := range tc.trajCache {
-		items = append(items, keyTime{key: k, t: v.fetchedAt})
+		items = append(items, keyTime{key: k, t: v.fetchedAt, bytes: estimateTrajEntryBytes(v)})
 	}
 	sort.Slice(items, func(i, j int) bool {
 		return items[i].t.Before(items[j].t)
 	})
-	// Remove oldest entries until we're at the limit
-	removeCount := len(tc.trajCache) - maxTrajCacheSize
-	for i := 0; i < removeCount; i++ {
+	// Keep at least 2 newest entries even if a single giant trajectory exceeds maxTrajCacheBytes.
+	for i := 0; i < len(items); i++ {
+		if len(tc.trajCache) <= maxTrajCacheSize && (totalBytes <= maxTrajCacheBytes || len(tc.trajCache) <= 2) {
+			break
+		}
 		delete(tc.trajCache, items[i].key)
+		totalBytes -= items[i].bytes
 	}
 }
 

@@ -127,6 +127,14 @@ type CascadeMessageItem struct {
 	IsOverflow bool `json:"isOverflow,omitempty"`
 	// IsScheduledTask is true for the initial automated prompt bubble of a scheduled-task conversation.
 	IsScheduledTask bool `json:"isScheduledTask,omitempty"`
+	// HandoverAccount is set on type "system_divider" messages representing an account-switch compact handover boundary.
+	HandoverAccount string `json:"handoverAccount,omitempty"`
+	// HandoverSummary holds optional compacted context summary attached to a divider or Codex handover message.
+	HandoverSummary string `json:"handoverSummary,omitempty"`
+	// CodexHandoverTurns is >0 when this user message carried an imported Codex Relay handover context block.
+	CodexHandoverTurns int `json:"codexHandoverTurns,omitempty"`
+	// CodexHandoverSessionID identifies the source Codex session imported with this user message.
+	CodexHandoverSessionID string `json:"codexHandoverSessionId,omitempty"`
 }
 
 // QueuedMessageItem represents a pending follow-up user message queued for execution.
@@ -434,8 +442,9 @@ type CascadeMessagesResponse struct {
 	ActiveFocus          string                 `json:"activeFocus,omitempty"`
 	ActiveFocusStarted   string                 `json:"activeFocusStartedAt,omitempty"`
 	ActivePlan           *StepPlanItem          `json:"activePlan,omitempty"`
-	LiveTextTranslations map[string]string      `json:"liveTextTranslations,omitempty"`
-	IsScheduledTask      bool                   `json:"isScheduledTask,omitempty"`
+	LiveTextTranslations  map[string]string      `json:"liveTextTranslations,omitempty"`
+	IsScheduledTask       bool                   `json:"isScheduledTask,omitempty"`
+	SealedBeforeStepIndex *int                   `json:"sealedBeforeStepIndex,omitempty"`
 }
 
 type TrajectoryMediaItem struct {
@@ -992,4 +1001,8 @@ type TrajectoryDetails struct {
 	ActiveFocusStarted string               `json:"activeFocusStartedAt,omitempty"`
 	ActivePlan         *StepPlanItem        `json:"activePlan,omitempty"`
 	IsScheduledTask    bool                 `json:"isScheduledTask,omitempty"`
+	// SealedBeforeStepIndex is set on stitched conversations to indicate the first global step index
+	// belonging to the currently active continuation segment; steps < SealedBeforeStepIndex are in
+	// sealed pre-switch segments and cannot be reverted upstream.
+	SealedBeforeStepIndex *int `json:"sealedBeforeStepIndex,omitempty"`
 }

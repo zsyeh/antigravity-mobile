@@ -489,20 +489,24 @@ func runGatewayServerOnce(mode gatewayMode, args []string) string {
 		var cErr error
 		customRelayRes, cErr = resolveCustomRelayResult(customRelayCfg)
 		if cErr != nil {
-			log.Fatalf("❌ Invalid MGY_CUSTOM_RELAY_* configuration: %v", cErr)
+			slog.Error("❌ Invalid MGY_CUSTOM_RELAY_* configuration; falling back to official/LAN mode instead of crash-looping", "err", cErr)
+			customRelayRes = nil
+			customRelayCfg = config.CustomRelayConfig{}
+		} else {
+			auth.RegisterRelayHost(customRelayRes.Subdomain)
+			authHandler.SetCloudEndpoint(customRelayRes.URL, tunnel.ModeRelayV1)
+			authHandler.SetPrimary(customRelayRes.Subdomain, 443, true)
+			cfDomain = customRelayRes.URL
+			cfDomainMode = tunnel.ModeRelayV1
+			qrHost = customRelayRes.Subdomain
+			qrPort = 443
+			extraHosts = nil
+			if netAddrs.LANIPv4 != "" {
+				extraHosts = append(extraHosts, netAddrs.LANIPv4)
+			}
 		}
-		auth.RegisterRelayHost(customRelayRes.Subdomain)
-		authHandler.SetCloudEndpoint(customRelayRes.URL, tunnel.ModeRelayV1)
-		authHandler.SetPrimary(customRelayRes.Subdomain, 443, true)
-		cfDomain = customRelayRes.URL
-		cfDomainMode = tunnel.ModeRelayV1
-		qrHost = customRelayRes.Subdomain
-		qrPort = 443
-		extraHosts = nil
-		if netAddrs.LANIPv4 != "" {
-			extraHosts = append(extraHosts, netAddrs.LANIPv4)
-		}
-	} else if cfCfg.Enabled {
+	}
+	if customRelayRes == nil && cfCfg.Enabled {
 		if cfCfg.Token != "" {
 			cachedCFRes = &tunnel.CFTunnelResult{
 				Success:   true,
@@ -758,7 +762,13 @@ func runGatewayServerOnce(mode gatewayMode, args []string) string {
 
 	// Multi-bucket quota guardian: 5 buckets low-quota, official early bonus-reset, and rapid/idle anomaly alerts.
 	// Works with or without Cockpit Tools by polling FetchLiveQuota every 5 minutes (plus 30s Cockpit cache checks).
-	if !hubCfg.Headless && notif != nil && !envDisabled("QUOTA_ALERT_ENABLED") {
+	// Even when push alerts are disabled, keep lightweight snapshot observation active so quota reset history,
+	// token-vs-quota analytics, and external account-switch logging stay accurate.
+	if !hubCfg.Headless {
+		go proxy.PruneOrphanStitchDiskCaches()
+		defer cockpit.FlushUsageAnalytics()
+
+		pushAlertsEnabled := notif != nil && !envDisabled("QUOTA_ALERT_ENABLED")
 		alertCfg := cockpit.QuotaAlertConfigFromEnv()
 		alertCfg.StatePath = filepath.Join(config.GetDataDir(), "quota_alert_state.json")
 		alertCfg.LiveEmail = func() string {
@@ -796,6 +806,9 @@ func runGatewayServerOnce(mode gatewayMode, args []string) string {
 			alertCfg.HostIdleSince = watcher.IdleSince
 		}
 		alertCfg.Notify = func(a cockpit.QuotaAlert) {
+			if !pushAlertsEnabled || notif == nil {
+				return
+			}
 			if err := notif.NotifyQuotaAlertLocalized(a.Level, a.StateKey, a.Title, a.Body, a.Localize); err != nil {
 				slog.Warn("[QuotaAlert] push failed", "err", err)
 			}
@@ -2441,12 +2454,38 @@ func buildRouterWithOptions(
 			writeJSON(w, http.StatusConflict, map[string]string{"error": cockpit.CockpitInstallHint, "code": "COCKPIT_REQUIRED"})
 			return
 		}
+		fromEmail, _, _ := p.GetActiveUserStatus()
+		var fromAccountID, toEmail string
+		if preQ, qErr := cockpit.GetQuotas(fromEmail); qErr == nil && preQ != nil {
+			for _, acc := range preQ.Accounts {
+				if acc.IsCurrent || (fromEmail != "" && strings.EqualFold(acc.Email, fromEmail)) {
+					fromAccountID = acc.ID
+					if fromEmail == "" {
+						fromEmail = acc.Email
+					}
+				}
+				if acc.ID == targetID || strings.EqualFold(acc.Email, targetID) {
+					toEmail = acc.Email
+				}
+			}
+		}
+		if toEmail == "" {
+			toEmail = targetID
+		}
 		slog.Info(fmt.Sprintf("[Cockpit] Switching account to: %s (quit Antigravity first, then Cockpit inject+relaunch)", targetID))
 		if err := cockpit.SwitchAccount(targetID); err != nil {
 			slog.Warn("[Cockpit] SwitchAccount failed", "err", err)
 			writeJSON(w, http.StatusInternalServerError, map[string]string{"error": "failed to switch account"})
 			return
 		}
+		cockpit.RecordAccountSwitch(cockpit.AccountSwitchEvent{
+			FromAccountID: fromAccountID,
+			FromEmail:     fromEmail,
+			ToAccountID:   targetID,
+			ToEmail:       toEmail,
+			Trigger:       cockpit.SwitchTriggerManual,
+			Reason:        "manual_switch",
+		})
 		if insp != nil {
 			if br, ok := insp.(inspector.BackoffResetter); ok {
 				br.ResetBackoff()
@@ -2484,6 +2523,43 @@ func buildRouterWithOptions(
 			return
 		}
 		writeJSON(w, http.StatusOK, resp)
+	})
+	rootMux.HandleFunc("GET /api/v1/cockpit/analytics", func(w http.ResponseWriter, r *http.Request) {
+		setJSONDeadline(w)
+		q := r.URL.Query()
+		rangeKey := strings.TrimSpace(q.Get("range"))
+		accountFilter := strings.TrimSpace(q.Get("account"))
+		limit := 50
+		if rawLimit := strings.TrimSpace(q.Get("limit")); rawLimit != "" {
+			if n, err := strconv.Atoi(rawLimit); err == nil && n > 0 {
+				limit = n
+			}
+		}
+		writeJSON(w, http.StatusOK, cockpit.GetUsageAnalytics(rangeKey, accountFilter, limit))
+	})
+	rootMux.HandleFunc("GET /api/v1/cockpit/switches", func(w http.ResponseWriter, r *http.Request) {
+		setJSONDeadline(w)
+		q := r.URL.Query()
+		limit, offset := 50, 0
+		if n, err := strconv.Atoi(strings.TrimSpace(q.Get("limit"))); err == nil && n > 0 {
+			limit = n
+		}
+		if n, err := strconv.Atoi(strings.TrimSpace(q.Get("offset"))); err == nil && n >= 0 {
+			offset = n
+		}
+		writeJSON(w, http.StatusOK, cockpit.GetAccountSwitchHistory(limit, offset, strings.TrimSpace(q.Get("trigger"))))
+	})
+	rootMux.HandleFunc("GET /api/v1/cockpit/resets", func(w http.ResponseWriter, r *http.Request) {
+		setJSONDeadline(w)
+		q := r.URL.Query()
+		limit, offset := 50, 0
+		if n, err := strconv.Atoi(strings.TrimSpace(q.Get("limit"))); err == nil && n > 0 {
+			limit = n
+		}
+		if n, err := strconv.Atoi(strings.TrimSpace(q.Get("offset"))); err == nil && n >= 0 {
+			offset = n
+		}
+		writeJSON(w, http.StatusOK, cockpit.GetQuotaResetHistory(limit, offset, strings.TrimSpace(q.Get("account")), strings.TrimSpace(q.Get("bucket"))))
 	})
 
 	// File / Artifact reading endpoint

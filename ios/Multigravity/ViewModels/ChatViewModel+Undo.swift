@@ -14,6 +14,7 @@ extension ChatViewModel {
             showConfirmUndoSheet = false
             activeUndoMessage = nil
             revertPreview = nil
+            revertPreviewError = nil
             undoErrorMessage = nil
         }
     }
@@ -24,9 +25,17 @@ extension ChatViewModel {
         undoPreviewTask?.cancel()
         self.activeUndoMessage = message
         self.revertPreview = nil
+        self.revertPreviewError = nil
         self.undoErrorMessage = nil
-        self.isLoadingRevertPreview = true
         self.showConfirmUndoSheet = true
+
+        if isSealedMessage(message) {
+            self.isLoadingRevertPreview = false
+            self.revertPreviewError = String(localized: "该消息位于切换账号前的已封存段落，无法撤回")
+            return
+        }
+
+        self.isLoadingRevertPreview = true
 
         let priorSnapshot = captureUndoPrecedingContext(for: message)
 
@@ -68,27 +77,38 @@ extension ChatViewModel {
             let updatedTarget = resolved.matchedMessage ?? self.cloneMessageWithStepIndex(message, stepIndex: validStepIndex)
             self.activeUndoMessage = updatedTarget
 
+            if self.isSealedStep(stepIndex: validStepIndex) {
+                self.isLoadingRevertPreview = false
+                self.revertPreview = nil
+                self.revertPreviewError = String(localized: "该消息位于切换账号前的已封存段落，无法撤回")
+                return
+            }
+
             do {
                 let preview = try await self.apiClient.fetchRevertPreview(cascadeId: activeCid, stepIndex: validStepIndex, baseURL: url)
                 guard !Task.isCancelled else { return }
                 self.revertPreview = preview
+                self.revertPreviewError = nil
                 self.isLoadingRevertPreview = false
             } catch {
                 guard !Task.isCancelled else { return }
                 self.isLoadingRevertPreview = false
-                self.revertPreview = RevertPreviewResponse(
-                    cascadeId: activeCid,
-                    stepIndex: validStepIndex,
-                    targetStepIndex: max(-1, validStepIndex - 1),
-                    files: [],
-                    hasCodeChanges: false
-                )
+                self.revertPreview = nil
+                self.revertPreviewError = Self.localizedRevertPreviewError(error)
             }
         }
     }
 
     public func confirmUndo() {
-        guard let message = activeUndoMessage, let url = settings.serverURL, !isReverting else { return }
+        guard let message = activeUndoMessage,
+              let url = settings.serverURL,
+              !isReverting,
+              revertPreviewError == nil else { return }
+        if isSealedMessage(message) {
+            self.revertPreviewError = String(localized: "该消息位于切换账号前的已封存段落，无法撤回")
+            self.undoErrorMessage = self.revertPreviewError
+            return
+        }
         AppReviewManager.shared.recordFriction()
 
         undoPreviewTask?.cancel()
@@ -144,6 +164,14 @@ extension ChatViewModel {
                 return
             }
 
+            if self.isSealedStep(stepIndex: stepIndex) {
+                self.isReverting = false
+                let sealedMsg = String(localized: "该消息位于切换账号前的已封存段落，无法撤回")
+                self.revertPreviewError = sealedMsg
+                self.undoErrorMessage = sealedMsg
+                return
+            }
+
             let isFirstUserMessage = !priorSnapshot.hasPriorServerMessages && stepIndex <= 0
 
             do {
@@ -196,12 +224,36 @@ extension ChatViewModel {
                 self.focusInputTrigger &+= 1
             } catch {
                 self.isReverting = false
-                self.undoErrorMessage = String(localized: "撤回失败: \(error.localizedDescription)")
+                if Self.isSealedRevertError(error) {
+                    let sealedMsg = String(localized: "该消息位于切换账号前的已封存段落，无法撤回")
+                    self.revertPreviewError = sealedMsg
+                    self.undoErrorMessage = sealedMsg
+                } else {
+                    self.undoErrorMessage = String(localized: "撤回失败: \(error.localizedDescription)")
+                }
             }
         }
     }
 
     // MARK: - Private Undo Helpers
+
+    private static func isSealedRevertError(_ error: Error) -> Bool {
+        let raw: String
+        if case let APIError.serverError(_, msg) = error {
+            raw = msg
+        } else {
+            raw = error.localizedDescription
+        }
+        let lower = raw.lowercased()
+        return lower.contains("sealed pre-switch segment") || lower.contains("sealed segment")
+    }
+
+    private static func localizedRevertPreviewError(_ error: Error) -> String {
+        if isSealedRevertError(error) {
+            return String(localized: "该消息位于切换账号前的已封存段落，无法撤回")
+        }
+        return String(localized: "无法获取撤回预览：\(error.localizedDescription)")
+    }
 
     private struct UndoPrecedingContext {
         let hasPriorServerMessages: Bool
@@ -318,6 +370,9 @@ extension ChatViewModel {
             modelName: msg.modelName,
             subagent: msg.subagent,
             workflow: msg.workflow,
+            stepPlan: msg.stepPlan,
+            focusText: msg.focusText,
+            startedAt: msg.startedAt,
             timestamp: msg.timestamp,
             slashCommands: msg.slashCommands,
             clientMessageId: msg.clientMessageId,
@@ -326,7 +381,11 @@ extension ChatViewModel {
             thinkingDuration: msg.thinkingDuration,
             thinkingBlocks: msg.thinkingBlocks,
             toolDetails: msg.toolDetails,
-            isScheduledTask: msg.isScheduledTask
+            isScheduledTask: msg.isScheduledTask,
+            handoverAccount: msg.handoverAccount,
+            handoverSummary: msg.handoverSummary,
+            codexHandoverTurns: msg.codexHandoverTurns,
+            codexHandoverSessionId: msg.codexHandoverSessionId
         )
     }
 }

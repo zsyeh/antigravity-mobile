@@ -14,6 +14,7 @@ public final class CodexRelayStore {
     public var errorMessage: String? = nil
 
     private var lastFetchAt: Date = .distantPast
+    private var inFlightRefreshTask: Task<Void, Never>? = nil
 
     private struct LocalCache: Codable {
         let available: Bool
@@ -61,6 +62,8 @@ public final class CodexRelayStore {
     }
 
     public func reloadForActiveGateway() {
+        inFlightRefreshTask?.cancel()
+        inFlightRefreshTask = nil
         lastFetchAt = .distantPast
         errorMessage = nil
         isLoading = false
@@ -68,12 +71,22 @@ public final class CodexRelayStore {
     }
 
     public func clearForUnpaired() {
+        inFlightRefreshTask?.cancel()
+        inFlightRefreshTask = nil
         lastFetchAt = .distantPast
         errorMessage = nil
         isLoading = false
         available = true
         sessions = []
         relayedCascadeIds = []
+    }
+
+    public var shouldShowTab: Bool {
+        available || !sessions.isEmpty || !relayedCascadeIds.isEmpty
+    }
+
+    public var unrelayedSessionCount: Int {
+        sessions.filter { !$0.isRelayed }.count
     }
 
     public func isRelayedCascade(_ cascadeId: String) -> Bool {
@@ -85,36 +98,53 @@ public final class CodexRelayStore {
         if !force && !sessions.isEmpty && Date().timeIntervalSince(lastFetchAt) < 12 {
             return
         }
+        // Single-flight guard: coalesce concurrent refresh callers onto the active request.
+        if let existing = inFlightRefreshTask {
+            await existing.value
+            if !force { return }
+        }
+
         let epoch = GatewayRuntimeState.shared.epoch
         let cacheKey = Self.currentCacheKey()
-        if sessions.isEmpty {
-            isLoading = true
-        }
-        errorMessage = nil
-        defer { isLoading = false }
+        let task = Task { @MainActor [weak self] in
+            guard let self else { return }
+            if self.sessions.isEmpty {
+                self.isLoading = true
+            }
+            self.errorMessage = nil
+            defer { self.isLoading = false }
 
-        do {
-            let resp = try await APIClient.shared.fetchCodexRelaySessions(baseURL: baseURL)
-            guard GatewayRuntimeState.shared.epoch == epoch else { return }
-            self.available = resp.available
-            self.sessions = resp.sessions
-            var relayed = Set(resp.relayedCascadeIds ?? [])
-            for s in resp.sessions {
-                if let cid = s.relayedCascadeId, !cid.isEmpty {
-                    relayed.insert(cid)
+            do {
+                let resp = try await APIClient.shared.fetchCodexRelaySessions(baseURL: baseURL)
+                guard !Task.isCancelled, GatewayRuntimeState.shared.epoch == epoch else { return }
+                self.available = resp.available
+                self.sessions = resp.sessions
+                var relayed = Set(resp.relayedCascadeIds ?? [])
+                for s in resp.sessions {
+                    if let cid = s.relayedCascadeId, !cid.isEmpty {
+                        relayed.insert(cid)
+                    }
+                    for cid in (s.relayedCascadeIds ?? []) where !cid.isEmpty {
+                        relayed.insert(cid)
+                    }
                 }
-                for cid in (s.relayedCascadeIds ?? []) where !cid.isEmpty {
-                    relayed.insert(cid)
+                self.relayedCascadeIds = relayed
+                self.lastFetchAt = Date()
+                self.saveToCache(for: cacheKey)
+            } catch {
+                guard !Task.isCancelled, GatewayRuntimeState.shared.epoch == epoch else { return }
+                if case APIError.serverError(let code, _) = error, code == 404 {
+                    self.available = false
+                }
+                if self.sessions.isEmpty {
+                    self.errorMessage = error.localizedDescription
                 }
             }
-            self.relayedCascadeIds = relayed
-            self.lastFetchAt = Date()
-            saveToCache(for: cacheKey)
-        } catch {
-            guard GatewayRuntimeState.shared.epoch == epoch else { return }
-            if sessions.isEmpty {
-                errorMessage = error.localizedDescription
-            }
+        }
+        inFlightRefreshTask = task
+        await task.value
+        if inFlightRefreshTask == task {
+            inFlightRefreshTask = nil
         }
     }
 
@@ -129,7 +159,8 @@ public final class CodexRelayStore {
         sessionId: String,
         prompt: String,
         workspaceUri: String?,
-        model: String? = nil
+        model: String? = nil,
+        clientMessageId: String = UUID().uuidString
     ) async throws -> CodexRelayContinueResponse {
         guard let baseURL = AppSettings.shared.serverURL else {
             throw APIError.invalidURL
@@ -139,14 +170,12 @@ public final class CodexRelayStore {
             prompt: prompt,
             workspaceUri: workspaceUri,
             model: model,
+            clientMessageId: clientMessageId,
             baseURL: baseURL
         )
         if let cid = resp.cascadeId, !cid.isEmpty {
             relayedCascadeIds.insert(cid)
             saveToCache(for: Self.currentCacheKey())
-        }
-        Task {
-            await self.refresh(force: true)
         }
         return resp
     }

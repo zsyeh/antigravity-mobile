@@ -570,7 +570,9 @@ func EvaluateAutoSwitch(resp *CockpitQuotaResponse, liveEmail string, rt AutoSwi
 	}
 
 	defaultAutoSwitch.switching = true
+	fromID := cur.ID
 	fromEmail := cur.Email
+	fromRemPct := metric.RemainingPercent
 	toID := target.ID
 	toEmail := target.Email
 	defaultAutoSwitch.mu.Unlock()
@@ -608,6 +610,19 @@ func EvaluateAutoSwitch(resp *CockpitQuotaResponse, liveEmail string, rt AutoSwi
 	defaultAutoSwitch.saveStateLocked()
 	st := defaultAutoSwitch.status
 	defaultAutoSwitch.mu.Unlock()
+
+	RecordAccountSwitch(AccountSwitchEvent{
+		TimestampMs:      nowMs,
+		FromAccountID:    fromID,
+		FromEmail:        fromEmail,
+		ToAccountID:      toID,
+		ToEmail:          toEmail,
+		Trigger:          SwitchTriggerAuto,
+		Reason:           fmt.Sprintf("threshold_below_%.0f%%", cfg.ThresholdPercent),
+		TargetBucket:     cfg.TargetBucket,
+		FromRemainingPct: fromRemPct,
+		ToRemainingPct:   targetRem,
+	})
 
 	slog.Info("[AutoSwitch] switched account automatically",
 		"bucket", cfg.TargetBucket,

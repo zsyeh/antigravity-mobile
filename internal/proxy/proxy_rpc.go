@@ -708,15 +708,16 @@ func (p *Proxy) handleGetAllCascadeTrajectories(w http.ResponseWriter, r *http.R
 		rootID := ResolveVisibleRootCascadeID(id)
 		if rootID != "" && rootID != id && !IsDeletedCascade(rootID) && s != nil {
 			status, _ := s["status"].(string)
-			if status == "CASCADE_RUN_STATUS_RUNNING" {
-				runningSubagentParents[rootID] = true
-			}
 			if modT, ok := rawModTimes[id]; ok && !modT.IsZero() {
 				if prev, exists := subagentLatestModTime[rootID]; !exists || modT.After(prev) {
 					subagentLatestModTime[rootID] = modT
 				}
 			}
 			if rootSum, exists := summaries[rootID]; exists && rootSum != nil {
+				if status == "CASCADE_RUN_STATUS_RUNNING" {
+					rootSum["status"] = "CASCADE_RUN_STATUS_RUNNING"
+					rawStatuses[rootID] = "CASCADE_RUN_STATUS_RUNNING"
+				}
 				if sc, ok := s["stepCount"].(float64); ok && sc > 0 {
 					rootSC, _ := rootSum["stepCount"].(float64)
 					rootSum["stepCount"] = rootSC + sc
@@ -1185,13 +1186,31 @@ func (p *Proxy) handleGetAllCascadeTrajectories(w http.ResponseWriter, r *http.R
 	}
 	var snapshots []snapEntry
 	for cid, entry := range defaultTrajCache.trajCache {
-		if entry != nil && entry.data != nil {
-			snapshots = append(snapshots, snapEntry{
-				cid:       cid,
-				fetchedAt: entry.fetchedAt,
-				data:      entry.data,
-			})
+		if entry == nil || entry.data == nil {
+			continue
 		}
+		if strings.HasPrefix(cid, "stitched:") {
+			rootID := strings.TrimPrefix(cid, "stitched:")
+			if rootID != "" {
+				snapshots = append(snapshots, snapEntry{
+					cid:       rootID,
+					fetchedAt: entry.fetchedAt,
+					data:      entry.data,
+				})
+			}
+			continue
+		}
+		// For stitched chains, skip raw Segment 0 (keyed by rootID) and individual child segments
+		// here so we inspect the combined "stitched:<rootID>" snapshot instead of mistaking sealed
+		// Segment 0's smaller stepCount for a stale cache and nuking the active stitched cache!
+		if len(GetStitchChainSegments(cid)) > 1 {
+			continue
+		}
+		snapshots = append(snapshots, snapEntry{
+			cid:       cid,
+			fetchedAt: entry.fetchedAt,
+			data:      entry.data,
+		})
 	}
 	defaultTrajCache.trajCacheMu.RUnlock()
 
@@ -1909,6 +1928,7 @@ func (p *Proxy) handleSearchConversations(w http.ResponseWriter, r *http.Request
 	if query != "" {
 		// Fast Path: Try local FTS5 SQLite query first (<10ms)
 		if results, err := SearchConversationsFTS5(r.Context(), query, req.Limit); err == nil && len(results) > 0 {
+			results = normalizeStitchedSearchResults(results)
 			enrichSearchResultsWithSideQuestions(results)
 			respBytes, _ := json.Marshal(ConversationSearchResponse{Results: results})
 			w.Header().Set("Content-Type", "application/json")
@@ -1932,6 +1952,7 @@ func (p *Proxy) handleSearchConversations(w http.ResponseWriter, r *http.Request
 		if rec.statusCode == http.StatusOK && len(body) > 2 {
 			var parsed ConversationSearchResponse
 			if json.Unmarshal(body, &parsed) == nil && len(parsed.Results) > 0 {
+				parsed.Results = normalizeStitchedSearchResults(parsed.Results)
 				enrichSearchResultsWithSideQuestions(parsed.Results)
 				if patched, err := json.Marshal(parsed); err == nil {
 					body = patched
@@ -1957,6 +1978,36 @@ func (p *Proxy) handleSearchConversations(w http.ResponseWriter, r *http.Request
 	w.Header().Set("Content-Type", "application/json")
 	w.WriteHeader(http.StatusOK)
 	w.Write(respBytes)
+}
+
+// normalizeStitchedSearchResults maps stitched child cascade IDs back to their visible root,
+// strips internal handover blocks from snippets, and deduplicates multiple hits per root cascade.
+func normalizeStitchedSearchResults(results []ConversationSearchResult) []ConversationSearchResult {
+	if len(results) == 0 {
+		return results
+	}
+	out := make([]ConversationSearchResult, 0, len(results))
+	seen := make(map[string]bool, len(results))
+	for _, r := range results {
+		origID := strings.TrimSpace(r.CascadeID)
+		if origID == "" {
+			continue
+		}
+		rootID := ResolveVisibleRootCascadeID(origID)
+		if IsDeletedCascade(rootID) || IsDeletedCascade(origID) {
+			continue
+		}
+		r.CascadeID = rootID
+		if r.Snippet != "" {
+			r.Snippet = StripCompactHandoverPrefix(r.Snippet)
+		}
+		if seen[rootID] {
+			continue
+		}
+		seen[rootID] = true
+		out = append(out, r)
+	}
+	return out
 }
 
 // enrichSearchResultsWithSideQuestions attaches side-question parentage metadata so clients

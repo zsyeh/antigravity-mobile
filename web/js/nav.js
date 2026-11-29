@@ -61,8 +61,8 @@ function renderRoute() {
     if (typeof PersistentStepsCache !== "undefined") PersistentStepsCache.flush();
   }
 
-  if (hash.startsWith("#c=")) {
-    const newCascadeId = hash.slice(3);
+  if (hash.startsWith("#c=") || hash.startsWith("#/chat/")) {
+    const newCascadeId = hash.startsWith("#/chat/") ? decodeURIComponent(hash.slice(7)) : hash.slice(3);
     const changed = activeCascadeId !== newCascadeId;
     if (changed && typeof WebVoiceCallManager !== "undefined" && WebVoiceCallManager.isInCall) {
       WebVoiceCallManager.endCall();
@@ -504,6 +504,8 @@ async function connectListEvents() {
       }
       if (frame.type === "changed") {
         scheduleListRefresh();
+      } else if (frame.type === "folders_changed") {
+        window.FoldersRelay?.onFoldersChangedEvent?.(frame);
       } else if (frame.type === "hello") {
         // Skip full HTTP list refetch when gateway confirms revision did not change while disconnected.
         if (listEventsHadConnection && !frame.unchanged) scheduleListRefresh();
@@ -800,6 +802,10 @@ async function markConversationAsRead(cascadeId) {
 
 let showArchivedOnly = false;
 let showStarredOnly = false;
+window.__syncNavFilterFlags = function (starredOnly, archivedOnly) {
+  showStarredOnly = Boolean(starredOnly);
+  showArchivedOnly = Boolean(archivedOnly);
+};
 const expandedBranchParentIds = new Set();
 const searchCollapsedBranchParentIds = new Set();
 const manuallyCollapsedActionBranchParentIds = new Set();
@@ -1111,10 +1117,21 @@ function renderConversationList(summaries, { forceReorder = false } = {}) {
     showStarredOnly = false;
   }
 
+  if (window.FoldersRelay) {
+    window.FoldersRelay.renderFolderBar(allNonSubagents);
+    if (window.FoldersRelay.isCodexRelayActive()) {
+      window.FoldersRelay.renderCodexRelayList(listEl, query);
+      return;
+    }
+  }
+
+  const activeCustomFolder = window.FoldersRelay?.getActiveFolder?.() || null;
+
   const sortedAll = allNonSubagents
     .filter((it) => {
       if (showArchivedOnly) return Boolean(it.annotations?.archived);
       if (showStarredOnly) return !it.annotations?.archived && Boolean(it.annotations?.starred);
+      if (activeCustomFolder) return window.FoldersRelay.matchesFolder(it, activeCustomFolder);
       return !it.annotations?.archived;
     })
     .sort((a, b) => {
@@ -1429,6 +1446,7 @@ function initConversationCardDelegation() {
       e.stopPropagation();
       showStarredOnly = true;
       showArchivedOnly = false;
+      window.FoldersRelay?.syncFromNavFlags?.(true, false);
       renderConversationList(currentTrajectories || {}, { forceReorder: true });
       return;
     }
@@ -1436,6 +1454,7 @@ function initConversationCardDelegation() {
     if (exitStarBtn) {
       e.stopPropagation();
       showStarredOnly = false;
+      window.FoldersRelay?.syncFromNavFlags?.(false, false);
       renderConversationList(currentTrajectories || {}, { forceReorder: true });
       return;
     }
@@ -1444,6 +1463,7 @@ function initConversationCardDelegation() {
       e.stopPropagation();
       showArchivedOnly = true;
       showStarredOnly = false;
+      window.FoldersRelay?.syncFromNavFlags?.(false, true);
       renderConversationList(currentTrajectories || {}, { forceReorder: true });
       return;
     }
@@ -1451,6 +1471,7 @@ function initConversationCardDelegation() {
     if (exitArchBtn) {
       e.stopPropagation();
       showArchivedOnly = false;
+      window.FoldersRelay?.syncFromNavFlags?.(false, false);
       renderConversationList(currentTrajectories || {}, { forceReorder: true });
       return;
     }
@@ -1743,6 +1764,10 @@ function initPullToRefresh() {
 
       try {
         await loadConversations();
+        window.FoldersRelay?.fetchFolders?.({ rerender: true });
+        if (window.FoldersRelay?.isCodexRelayActive?.()) {
+          window.FoldersRelay.fetchCodexSessions({ force: true, rerender: true });
+        }
       } finally {
         setTimeout(() => {
           refreshBar.classList.remove("refreshing");

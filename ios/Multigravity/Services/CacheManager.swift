@@ -23,6 +23,7 @@ public nonisolated struct CachedChatSession: Codable, Sendable {
     public let workspaceName: String?
     public let branchOrigin: SideQuestionOrigin?
     public let sideQuestions: [SideQuestionCardItem]?
+    public let sealedBeforeStepIndex: Int?
     public let savedAt: Date
     
     public init(
@@ -45,6 +46,7 @@ public nonisolated struct CachedChatSession: Codable, Sendable {
         workspaceName: String? = nil,
         branchOrigin: SideQuestionOrigin? = nil,
         sideQuestions: [SideQuestionCardItem]? = nil,
+        sealedBeforeStepIndex: Int? = nil,
         savedAt: Date = Date()
     ) {
         self.cascadeId = cascadeId
@@ -66,6 +68,7 @@ public nonisolated struct CachedChatSession: Codable, Sendable {
         self.workspaceName = workspaceName
         self.branchOrigin = branchOrigin
         self.sideQuestions = sideQuestions
+        self.sealedBeforeStepIndex = sealedBeforeStepIndex
         self.savedAt = savedAt
     }
 }

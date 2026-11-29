@@ -116,6 +116,20 @@ func (p *Proxy) GetCascadeChanges(cascadeID string, fromStepIndex *int, port int
 		target = *fromStepIndex - 1
 	}
 	preview, err := p.GetRevertPreview(cascadeID, 0, &target, port, token)
+	if err != nil && target < 0 && strings.Contains(err.Error(), "step_index out of bounds") {
+		// Newer Antigravity language_server rejects negative stepIndex (-1) with HTTP 500.
+		// Retry from step 0, and treat empty-trajectory out-of-bounds cleanly as no changes.
+		zero := 0
+		preview, err = p.GetRevertPreview(cascadeID, 0, &zero, port, token)
+		if err != nil && strings.Contains(err.Error(), "step_index out of bounds") {
+			return &CascadeChangesResponse{
+				CascadeID:     cascadeID,
+				FromStepIndex: fromStepIndex,
+				Files:         []CascadeChangesFile{},
+				HasChanges:    false,
+			}, nil
+		}
+	}
 	if err != nil {
 		return nil, err
 	}

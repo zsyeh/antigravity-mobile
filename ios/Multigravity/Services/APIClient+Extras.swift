@@ -14,11 +14,15 @@ extension APIClient {
         body: Req,
         baseURL: URL,
         timeout: TimeInterval = 20,
+        extraHeaders: [String: String] = [:],
         failurePrefix: String
     ) async throws -> Resp {
         var request = URLRequest(url: baseURL.appendingPathComponent(path))
         request.httpMethod = "POST"
         request.setValue("application/json", forHTTPHeaderField: "Content-Type")
+        for (k, v) in extraHeaders where !k.isEmpty && !v.isEmpty {
+            request.setValue(v, forHTTPHeaderField: k)
+        }
         request.httpBody = try JSONEncoder().encode(body)
         request.timeoutInterval = timeout
 
@@ -576,15 +580,90 @@ extension APIClient {
         )
     }
 
-    /// 保存用户自定义会话文件夹配置（PUT /gateway/folders）。
-    public func saveConversationFolders(_ folders: [ConversationFolder], baseURL: URL) async throws -> ConversationFoldersResponse {
-        let body = try JSONEncoder().encode(ConversationFoldersUpdateRequest(folders: folders))
-        return try await gatewayJSONRequest(
+    private func sendConversationFoldersRequest(
+        method: String,
+        bodyData: Data?,
+        baseURL: URL,
+        failurePrefix: String
+    ) async throws -> ConversationFoldersResponse {
+        var request = URLRequest(url: baseURL.appendingPathComponent("gateway/folders"))
+        request.httpMethod = method
+        if let bodyData {
+            request.setValue("application/json", forHTTPHeaderField: "Content-Type")
+            request.httpBody = bodyData
+        }
+        request.timeoutInterval = 15
+
+        let reqEpoch = GatewayRuntimeState.shared.epoch
+        let data: Data
+        let response: URLResponse
+        do {
+            (data, response) = try await transport.send(request: request)
+        } catch {
+            throw APIError.networkError(error.localizedDescription)
+        }
+        guard let http = response as? HTTPURLResponse else {
+            throw APIError.networkError("Invalid response type")
+        }
+        if (200...299).contains(http.statusCode) {
+            do {
+                return try JSONDecoder().decode(ConversationFoldersResponse.self, from: data)
+            } catch {
+                throw APIError.decodingError(error.localizedDescription)
+            }
+        }
+        if http.statusCode == 401 {
+            postTokenRevokedIfCurrentEpoch(reqEpoch, url: request.url, data: data)
+        }
+        if http.statusCode == 409,
+           let conflict = try? JSONDecoder().decode(ConversationFolderConflictResponse.self, from: data),
+           let current = conflict.state {
+            throw ConversationFolderSyncError.revisionConflict(current: current)
+        }
+        if http.statusCode == 405 {
+            throw ConversationFolderSyncError.methodNotSupported
+        }
+        if http.statusCode == 404 && method == "PATCH" {
+            let msg = (try? JSONDecoder().decode(GatewayErrorBody.self, from: data))?.error ?? ""
+            if msg.lowercased().contains("not found") && msg.lowercased().contains("folder") {
+                throw ConversationFolderSyncError.folderNotFound
+            }
+            throw ConversationFolderSyncError.methodNotSupported
+        }
+        let msg = (try? JSONDecoder().decode(GatewayErrorBody.self, from: data))?.error
+            ?? String(data: data, encoding: .utf8)
+            ?? "HTTP \(http.statusCode)"
+        throw APIError.serverError(statusCode: http.statusCode, message: "\(failurePrefix): \(msg)")
+    }
+
+    /// 保存用户自定义会话文件夹配置（PUT /gateway/folders），支持 optimistic concurrency `expectedRevision`。
+    public func saveConversationFolders(
+        _ folders: [ConversationFolder],
+        expectedRevision: Int64? = nil,
+        baseURL: URL
+    ) async throws -> ConversationFoldersResponse {
+        let body = try JSONEncoder().encode(
+            ConversationFoldersUpdateRequest(folders: folders, expectedRevision: expectedRevision)
+        )
+        return try await sendConversationFoldersRequest(
             method: "PUT",
-            path: "gateway/folders",
             bodyData: body,
             baseURL: baseURL,
             failurePrefix: String(localized: "保存文件夹配置失败")
+        )
+    }
+
+    /// 单项原子增量修改文件夹（PATCH /gateway/folders），避免多设备全量覆盖。
+    public func mutateConversationFolders(
+        _ mutation: ConversationFolderMutationRequest,
+        baseURL: URL
+    ) async throws -> ConversationFoldersResponse {
+        let body = try JSONEncoder().encode(mutation)
+        return try await sendConversationFoldersRequest(
+            method: "PATCH",
+            bodyData: body,
+            baseURL: baseURL,
+            failurePrefix: String(localized: "更新文件夹配置失败")
         )
     }
 
@@ -598,7 +677,7 @@ extension APIClient {
         )
     }
 
-    // MARK: - Codex Relay (codex reley) 本机 Codex 会话读取与接力
+    // MARK: - Codex Relay 本机 Codex 会话读取与接力
 
     /// 获取本机 `~/.codex` 会话列表与已接力映射（GET /gateway/codex-relay/sessions）。
     public func fetchCodexRelaySessions(
@@ -674,6 +753,7 @@ extension APIClient {
         workspaceUri: String?,
         model: String? = nil,
         maxHistoryMessages: Int? = nil,
+        clientMessageId: String = UUID().uuidString,
         baseURL: URL
     ) async throws -> CodexRelayContinueResponse {
         try await gatewayPost(
@@ -687,6 +767,7 @@ extension APIClient {
             ),
             baseURL: baseURL,
             timeout: 30,
+            extraHeaders: ["X-Client-Message-Id": clientMessageId],
             failurePrefix: String(localized: "接力 Codex 对话失败")
         )
     }

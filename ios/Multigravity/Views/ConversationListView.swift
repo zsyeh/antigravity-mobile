@@ -227,11 +227,39 @@ public struct ConversationListView: View {
                 navigationPath = [item]
             }
         }) {
-            NewConversationSheet(onSelectProject: { project in
-                let session = CacheManager.shared.createLocalDraftSession(project: project)
-                pendingCreatedConversation = session.toConversationItem()
-                showNewConversation = false
-            })
+            let currentCustomFolder: ConversationFolder? = {
+                if case .customFolder(let fid) = viewModel.selectedWorkspaceFilter {
+                    return folderStore.folder(id: fid)
+                }
+                return nil
+            }()
+            NewConversationSheet(
+                activeFolder: currentCustomFolder,
+                onSelectProject: { project in
+                    let session = CacheManager.shared.createLocalDraftSession(project: project)
+                    if let folder = currentCustomFolder {
+                        folderStore.bindDraftToFolder(draftId: session.id, folderId: folder.id)
+                    }
+                    pendingCreatedConversation = session.toConversationItem()
+                    showNewConversation = false
+                },
+                onStartChatInFolder: { folder in
+                    let session = CacheManager.shared.createLocalDraftSession(project: .pureChat)
+                    folderStore.bindDraftToFolder(draftId: session.id, folderId: folder.id)
+                    selectWorkspaceFilter(.customFolder(folder.id))
+                    pendingCreatedConversation = session.toConversationItem()
+                    showNewConversation = false
+                },
+                onCategoryCreated: { created, startChatImmediately in
+                    selectWorkspaceFilter(.customFolder(created.id))
+                    if startChatImmediately {
+                        let session = CacheManager.shared.createLocalDraftSession(project: .pureChat)
+                        folderStore.bindDraftToFolder(draftId: session.id, folderId: created.id)
+                        pendingCreatedConversation = session.toConversationItem()
+                    }
+                    showNewConversation = false
+                }
+            )
             .presentationDragIndicator(.visible)
         }
         .sheet(isPresented: $showAccountQuota) {
@@ -1013,40 +1041,23 @@ public struct ConversationListView: View {
     private func handleDirectPureChatLongPress() {
         UIImpactFeedbackGenerator(style: .medium).impactOccurred()
         let session = CacheManager.shared.createLocalDraftSession(project: .pureChat)
+        if case .customFolder(let folderId) = viewModel.selectedWorkspaceFilter {
+            folderStore.bindDraftToFolder(draftId: session.id, folderId: folderId)
+        }
         openConversation(session.toConversationItem())
     }
 
     private func handleNewConversationTapped() {
-        guard let filter = viewModel.selectedWorkspaceFilter else {
-            showNewConversation = true
-            return
-        }
-        switch filter {
-        case .workspace(let wsName):
-            let cachedProjects = ProjectCacheManager.shared.loadProjects()
-            if let matched = cachedProjects.first(where: { !$0.isPureChat && ($0.name == wsName || $0.displayName == wsName) }) {
-                let session = CacheManager.shared.createLocalDraftSession(project: matched)
-                openConversation(session.toConversationItem())
-            } else if let draftProj = viewModel.workspaceFilteredConversations.compactMap(\.draftProject).first(where: { !$0.isPureChat }) {
-                let session = CacheManager.shared.createLocalDraftSession(project: draftProj)
-                openConversation(session.toConversationItem())
-            } else {
-                showNewConversation = true
-            }
-        case .customFolder(let folderId):
-            if let folder = folderStore.folder(id: folderId),
-               folder.workspaces.count == 1,
-               !folder.includePureChat,
-               let wsName = folder.workspaces.first,
-               let matched = ProjectCacheManager.shared.loadProjects().first(where: { !$0.isPureChat && ($0.name == wsName || $0.displayName == wsName) }) {
-                let session = CacheManager.shared.createLocalDraftSession(project: matched)
-                openConversation(session.toConversationItem())
-            } else {
-                showNewConversation = true
-            }
-        case .codexRelay, .archived, .starred:
-            showNewConversation = true
-        }
+        // 统一弹出清晰的「新建对话 / 分类」面板：支持直接新建虚拟分类、在当前或已有分类下新建对话，以及可选关联工作区
+        showNewConversation = true
+    }
+
+    private func startNewChatInCustomFolder(_ folder: ConversationFolder) {
+        UIImpactFeedbackGenerator(style: .medium).impactOccurred()
+        let session = CacheManager.shared.createLocalDraftSession(project: .pureChat)
+        folderStore.bindDraftToFolder(draftId: session.id, folderId: folder.id)
+        selectWorkspaceFilter(.customFolder(folder.id))
+        openConversation(session.toConversationItem())
     }
 
     private var shouldUseCollapsedHostHeader: Bool {
@@ -1591,14 +1602,15 @@ public struct ConversationListView: View {
                     .transition(.opacity.combined(with: .scale(scale: 0.94, anchor: .top)).combined(with: .move(edge: .top)))
             }
 
-            // 顶部常驻横向文件夹标签栏（全部 / codex reley / 自定义文件夹 / 工作区）
+            // 顶部常驻横向分类标签栏（全部 / Codex Relay / 自定义分类 / 工作区）
+            let tabStatsSnapshot = viewModel.buildFolderTabStatsSnapshot()
             ConversationFolderBarView(
                 selectedFilter: viewModel.selectedWorkspaceFilter,
-                allStats: viewModel.allTabStats,
+                allStats: tabStatsSnapshot.all,
                 customFolders: folderStore.folders,
                 workspaceOptions: viewModel.availableWorkspaceFilters,
                 statsProvider: { filter in
-                    viewModel.stats(for: filter)
+                    tabStatsSnapshot.stats(for: filter)
                 },
                 onSelect: { target in
                     if let target {
@@ -1620,6 +1632,9 @@ public struct ConversationListView: View {
                 onCreateFolderFromWorkspace: { wsName in
                     presetWorkspaceForNewFolder = wsName
                     showCreateFolderFromWorkspace = true
+                },
+                onNewChatInCustomFolder: { folder in
+                    startNewChatInCustomFolder(folder)
                 }
             )
             .listRowInsets(EdgeInsets(top: 2, leading: 0, bottom: 6, trailing: 0))
@@ -1640,7 +1655,7 @@ public struct ConversationListView: View {
                viewModel.filteredConversations.isEmpty && unmatchedContentHits.isEmpty && !viewModel.isSearchingContent {
                 let activeName = viewModel.displayName(for: activeFilter)
                 VStack(spacing: 10) {
-                    Image(systemName: viewModel.searchQuery.isEmpty ? (activeFilter.isArchived ? "archivebox" : (activeFilter.isStarred ? "star" : "folder")) : "magnifyingglass")
+                    Image(systemName: viewModel.searchQuery.isEmpty ? (activeFilter.isArchived ? "archivebox" : (activeFilter.isStarred ? "star" : (activeFilter.isUngrouped ? "tray" : "folder"))) : "magnifyingglass")
                         .font(.system(size: 28))
                         .foregroundColor(.secondary)
                     Text(viewModel.searchQuery.isEmpty
@@ -1651,18 +1666,25 @@ public struct ConversationListView: View {
                     HStack(spacing: 10) {
                         if case .customFolder(let folderId) = activeFilter,
                            let folder = folderStore.folder(id: folderId) {
-                            Button("添加会话到此文件夹") {
-                                folderToEdit = folder
+                            Button("新建对话") {
+                                startNewChatInCustomFolder(folder)
                             }
                             .font(.system(size: 13.5, weight: .semibold))
                             .buttonStyle(.borderedProminent)
                             .tint(folder.tintColor)
+
+                            Button("归入已有会话") {
+                                folderToEdit = folder
+                            }
+                            .font(.system(size: 13.5, weight: .semibold))
+                            .buttonStyle(.bordered)
+                        } else {
+                            Button("查看全部会话") {
+                                clearWorkspaceFilter()
+                            }
+                            .font(.system(size: 13.5, weight: .semibold))
+                            .buttonStyle(.bordered)
                         }
-                        Button("查看全部会话") {
-                            clearWorkspaceFilter()
-                        }
-                        .font(.system(size: 13.5, weight: .semibold))
-                        .buttonStyle(.bordered)
                     }
                     .padding(.top, 2)
                 }
@@ -1793,7 +1815,7 @@ public struct ConversationListView: View {
             }
             .animation(.spring(response: 0.34, dampingFraction: 0.86), value: displayRows.map(\.id))
 
-            // codex reley：本机 Codex 对话列表（点开阅读全文并一键本地继续）
+            // Codex Relay：本机 Codex 对话列表（点开阅读全文并一键本地继续）
             if viewModel.selectedWorkspaceFilter == .codexRelay {
                 HStack(spacing: 6) {
                     Image(systemName: "terminal.fill")
@@ -1823,6 +1845,75 @@ public struct ConversationListView: View {
                 .listRowInsets(EdgeInsets(top: 8, leading: 18, bottom: 2, trailing: 18))
                 .listRowSeparator(.hidden)
                 .listRowBackground(Color.clear)
+
+                if !codexRelayStore.sessions.isEmpty {
+                    let codexWorkspaces = viewModel.availableCodexWorkspaces
+                    ScrollView(.horizontal, showsIndicators: false) {
+                        HStack(spacing: 7) {
+                            Button {
+                                UIImpactFeedbackGenerator(style: .light).impactOccurred()
+                                viewModel.codexUnrelayedOnly.toggle()
+                            } label: {
+                                HStack(spacing: 4) {
+                                    Image(systemName: viewModel.codexUnrelayedOnly ? "checkmark.circle.fill" : "circle")
+                                        .font(.system(size: 10.5, weight: .semibold))
+                                    Text("仅未接力")
+                                        .font(.system(size: 12, weight: .medium))
+                                }
+                                .foregroundColor(viewModel.codexUnrelayedOnly ? .white : .teal)
+                                .padding(.horizontal, 10)
+                                .padding(.vertical, 5)
+                                .background(
+                                    viewModel.codexUnrelayedOnly ? Color.teal : Color.teal.opacity(0.12),
+                                    in: Capsule()
+                                )
+                            }
+                            .buttonStyle(.plain)
+
+                            if codexWorkspaces.count > 1 {
+                                Button {
+                                    UIImpactFeedbackGenerator(style: .light).impactOccurred()
+                                    viewModel.codexWorkspaceFilter = nil
+                                } label: {
+                                    Text("全部工作区")
+                                        .font(.system(size: 12, weight: .medium))
+                                        .foregroundColor(viewModel.codexWorkspaceFilter == nil ? .white : .primary)
+                                        .padding(.horizontal, 10)
+                                        .padding(.vertical, 5)
+                                        .background(
+                                            viewModel.codexWorkspaceFilter == nil ? Color.indigo : Color(uiColor: .secondarySystemBackground),
+                                            in: Capsule()
+                                        )
+                                }
+                                .buttonStyle(.plain)
+
+                                ForEach(codexWorkspaces, id: \.self) { ws in
+                                    let isSel = viewModel.codexWorkspaceFilter == ws
+                                    Button {
+                                        UIImpactFeedbackGenerator(style: .light).impactOccurred()
+                                        viewModel.codexWorkspaceFilter = isSel ? nil : ws
+                                    } label: {
+                                        Text(ws)
+                                            .font(.system(size: 12, weight: .medium, design: .monospaced))
+                                            .foregroundColor(isSel ? .white : .primary)
+                                            .padding(.horizontal, 10)
+                                            .padding(.vertical, 5)
+                                            .background(
+                                                isSel ? Color.indigo : Color(uiColor: .secondarySystemBackground),
+                                                in: Capsule()
+                                            )
+                                    }
+                                    .buttonStyle(.plain)
+                                }
+                            }
+                        }
+                        .padding(.horizontal, 16)
+                        .padding(.vertical, 3)
+                    }
+                    .listRowInsets(EdgeInsets(top: 2, leading: 0, bottom: 4, trailing: 0))
+                    .listRowSeparator(.hidden)
+                    .listRowBackground(Color.clear)
+                }
 
                 if codexRelayStore.isLoading && codexRelayStore.sessions.isEmpty {
                     HStack(spacing: 8) {

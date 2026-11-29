@@ -28,6 +28,11 @@ public struct AccountQuotaSheet: View {
     @State private var autoSwitchResponse: AutoSwitchResponse? = nil
     @State private var isAutoSwitchExpanded: Bool = false
     @State private var isSavingAutoSwitch: Bool = false
+    @State private var analyticsRange: CockpitAnalyticsRange = .sevenDays
+    @State private var analyticsResponse: CockpitAnalyticsResponse? = nil
+    @State private var isLoadingAnalytics: Bool = false
+    @State private var analyticsError: String? = nil
+    @State private var analyticsRequestToken: Int = 0
     @Binding public var quotaResponse: CockpitQuotaResponse?
     public let tokenHistory: TokenHistoryResponse?
     public let isLoadingTokenHistory: Bool
@@ -196,6 +201,10 @@ public struct AccountQuotaSheet: View {
     }
     
     private func maskEmail(_ email: String) -> String {
+        Self.maskEmail(email)
+    }
+
+    static func maskEmail(_ email: String) -> String {
         let parts = email.split(separator: "@", maxSplits: 1, omittingEmptySubsequences: false)
         guard parts.count == 2 else { return email }
         let local = String(parts[0])
@@ -217,6 +226,33 @@ public struct AccountQuotaSheet: View {
         }
         return "\(maskPart(local))@\(maskPart(domain))"
     }
+
+    @ViewBuilder
+    private func lifetimeSwitchQuickChip(totalCount: Int) -> some View {
+        Button(action: {
+            UIImpactFeedbackGenerator(style: .light).impactOccurred()
+            withAnimation(.easeInOut(duration: 0.2)) {
+                selectedTab = 2
+            }
+        }) {
+            HStack(spacing: 4) {
+                Image(systemName: "arrow.left.arrow.right")
+                    .font(.system(size: 9.5, weight: .semibold))
+                Text("累计切号 \(totalCount) 次")
+                    .font(.system(size: 11, weight: .semibold))
+                    .monospacedDigit()
+                Image(systemName: "chevron.right")
+                    .font(.system(size: 8.5, weight: .bold))
+                    .opacity(0.75)
+            }
+            .foregroundColor(.indigo)
+            .padding(.horizontal, 8)
+            .padding(.vertical, 3.5)
+            .background(Color.indigo.opacity(colorScheme == .dark ? 0.20 : 0.11))
+            .clipShape(Capsule())
+        }
+        .buttonStyle(.plain)
+    }
     
     public var body: some View {
         NavigationStack {
@@ -224,6 +260,7 @@ public struct AccountQuotaSheet: View {
                 Picker("视图模式", selection: $selectedTab) {
                     Text("实时配额").tag(0)
                     Text("Token 历史").tag(1)
+                    Text("切号与用量").tag(2)
                 }
                 .pickerStyle(.segmented)
                 .padding(.horizontal, 16)
@@ -234,6 +271,17 @@ public struct AccountQuotaSheet: View {
                     VStack(spacing: 18) {
                         if selectedTab == 1 {
                             tokenHistorySection
+                        } else if selectedTab == 2 {
+                            CockpitAnalyticsTabView(
+                                range: $analyticsRange,
+                                response: analyticsResponse,
+                                isLoading: isLoadingAnalytics,
+                                errorMessage: analyticsError,
+                                isMasked: isMasked,
+                                onRefresh: {
+                                    Task { await loadAnalytics(range: analyticsRange, silent: false) }
+                                }
+                            )
                         } else {
                             if let current = currentAccount {
                                 VStack(alignment: .leading, spacing: 10) {
@@ -282,6 +330,14 @@ public struct AccountQuotaSheet: View {
                                     .padding(.horizontal, 4)
                                     
                                     accountCard(for: current, isCurrent: true)
+
+                                    if otherAccounts.isEmpty, let analytics = analyticsResponse {
+                                        HStack {
+                                            Spacer()
+                                            lifetimeSwitchQuickChip(totalCount: analytics.switchStats.totalCount)
+                                        }
+                                        .padding(.horizontal, 4)
+                                    }
                                 }
                             }
                             
@@ -289,11 +345,17 @@ public struct AccountQuotaSheet: View {
                                 cockpitInstallHintCard
                             } else if !otherAccounts.isEmpty {
                                 VStack(alignment: .leading, spacing: 10) {
-                                    Text("备用账号 (\(otherAccounts.count))")
-                                        .font(.system(size: 13, weight: .semibold))
-                                        .foregroundColor(.secondary)
-                                        .textCase(.uppercase)
-                                        .padding(.horizontal, 4)
+                                    HStack {
+                                        Text("备用账号 (\(otherAccounts.count))")
+                                            .font(.system(size: 13, weight: .semibold))
+                                            .foregroundColor(.secondary)
+                                            .textCase(.uppercase)
+                                        Spacer()
+                                        if let analytics = analyticsResponse {
+                                            lifetimeSwitchQuickChip(totalCount: analytics.switchStats.totalCount)
+                                        }
+                                    }
+                                    .padding(.horizontal, 4)
                                     
                                     ForEach(otherAccounts) { acc in
                                         accountCard(for: acc, isCurrent: false)
@@ -321,7 +383,7 @@ public struct AccountQuotaSheet: View {
             .navigationBarTitleDisplayMode(.inline)
             .toolbar {
                 ToolbarItem(placement: .topBarLeading) {
-                    if selectedTab == 0 {
+                    if selectedTab == 0 || selectedTab == 2 {
                         Button(action: {
                             isMasked.toggle()
                             AppSettings.shared.syncWidgetConfiguration()
@@ -372,6 +434,29 @@ public struct AccountQuotaSheet: View {
                             }
                         }
                         .disabled(isRefreshing || switchingAccountId != nil)
+                    } else if selectedTab == 2 {
+                        Button(action: {
+                            Task {
+                                await loadAnalytics(range: analyticsRange, silent: false)
+                            }
+                        }) {
+                            if #available(iOS 18.0, *) {
+                                Image(systemName: "arrow.clockwise")
+                                    .font(.system(size: 15, weight: .semibold))
+                                    .symbolEffect(.rotate.clockwise, isActive: isLoadingAnalytics)
+                            } else {
+                                Image(systemName: "arrow.clockwise")
+                                    .font(.system(size: 15, weight: .semibold))
+                                    .rotationEffect(.degrees(isLoadingAnalytics ? 360 : 0))
+                                    .animation(
+                                        isLoadingAnalytics
+                                            ? .linear(duration: 1).repeatForever(autoreverses: false)
+                                            : .default,
+                                        value: isLoadingAnalytics
+                                    )
+                            }
+                        }
+                        .disabled(isLoadingAnalytics)
                     } else {
                         Button(action: {
                             shareTokenHistory()
@@ -391,6 +476,7 @@ public struct AccountQuotaSheet: View {
             }
             .presentationDragIndicator(.visible)
             .task {
+                Task { await loadAnalytics(range: analyticsRange, silent: true) }
                 await loadAutoSwitchConfig()
                 guard let onAppearFetch = onAppearFetch else { return }
                 await onAppearFetch()
@@ -401,24 +487,43 @@ public struct AccountQuotaSheet: View {
                 }
             }
             .task(id: selectedTab) {
-                guard selectedTab == 1 else { return }
-                await onLoadTokenHistory?(false)
-                while !Task.isCancelled {
-                    try? await Task.sleep(nanoseconds: 60_000_000_000)
-                    guard !Task.isCancelled else { break }
-                    if scenePhase == .active {
-                        await onLoadTokenHistory?(false)
+                if selectedTab == 1 {
+                    await onLoadTokenHistory?(false)
+                    while !Task.isCancelled {
+                        try? await Task.sleep(nanoseconds: 60_000_000_000)
+                        guard !Task.isCancelled else { break }
+                        if scenePhase == .active {
+                            await onLoadTokenHistory?(false)
+                        }
+                    }
+                } else if selectedTab == 2 {
+                    await loadAnalytics(range: analyticsRange, silent: analyticsResponse != nil)
+                    while !Task.isCancelled {
+                        try? await Task.sleep(nanoseconds: 60_000_000_000)
+                        guard !Task.isCancelled else { break }
+                        if scenePhase == .active {
+                            await loadAnalytics(range: analyticsRange, silent: true)
+                        }
                     }
                 }
             }
+            .onChange(of: analyticsRange) { _, newRange in
+                Task { await loadAnalytics(range: newRange, silent: false) }
+            }
             .onChange(of: scenePhase) { _, newPhase in
-                if newPhase == .active && selectedTab == 1 {
-                    Task { await onLoadTokenHistory?(false) }
+                if newPhase == .active {
+                    if selectedTab == 1 {
+                        Task { await onLoadTokenHistory?(false) }
+                    } else if selectedTab == 2 {
+                        Task { await loadAnalytics(range: analyticsRange, silent: true) }
+                    }
                 }
             }
             .onReceive(NotificationCenter.default.publisher(for: UIApplication.didBecomeActiveNotification)) { _ in
                 if selectedTab == 1 {
                     Task { await onLoadTokenHistory?(false) }
+                } else if selectedTab == 2 {
+                    Task { await loadAnalytics(range: analyticsRange, silent: true) }
                 }
             }
             .alert(alertTitle, isPresented: Binding(get: { errorMessage != nil }, set: { if !$0 { errorMessage = nil } })) {
@@ -504,6 +609,7 @@ public struct AccountQuotaSheet: View {
         do {
             try await onSwitch(acc.id)
             UINotificationFeedbackGenerator().notificationOccurred(.success)
+            Task { await loadAnalytics(range: analyticsRange, silent: true) }
         } catch {
             UINotificationFeedbackGenerator().notificationOccurred(.error)
             alertTitle = String(localized: "切换账号失败")
@@ -1205,6 +1311,37 @@ public struct AccountQuotaSheet: View {
             autoSwitchResponse = resp
         }
     }
+
+    @MainActor
+    private func loadAnalytics(range: CockpitAnalyticsRange, silent: Bool) async {
+        guard let baseURL = AppSettings.shared.serverURL else { return }
+        analyticsRequestToken += 1
+        let token = analyticsRequestToken
+        if !silent {
+            isLoadingAnalytics = true
+            analyticsError = nil
+        }
+        defer {
+            if token == analyticsRequestToken {
+                isLoadingAnalytics = false
+            }
+        }
+        do {
+            let resp = try await APIClient.shared.fetchCockpitAnalytics(
+                baseURL: baseURL,
+                range: range.rawValue,
+                limit: 50
+            )
+            guard token == analyticsRequestToken else { return }
+            analyticsResponse = resp
+            analyticsError = nil
+        } catch {
+            guard token == analyticsRequestToken else { return }
+            if !silent || analyticsResponse == nil {
+                analyticsError = error.localizedDescription
+            }
+        }
+    }
 }
 
 public struct WeeklyPaceDetailItem: Identifiable, Sendable {
@@ -1718,5 +1855,1124 @@ private struct ModelUsageBreakdownSheet: View {
             Text(label).font(.system(size: 10)).foregroundColor(.secondary)
             Text(value).font(.system(size: 12, weight: .semibold, design: .monospaced))
         }
+    }
+}
+
+// MARK: - Cockpit Analytics Tab (Switches, Token vs Quota %, Quota Resets)
+
+private enum AnalyticsDisplayHelpers {
+    static func formatDateTime(_ date: Date) -> String {
+        let cal = Calendar.current
+        let comps = cal.dateComponents([.year, .month, .day, .hour, .minute], from: date)
+        let year = comps.year ?? 0
+        let month = comps.month ?? 1
+        let day = comps.day ?? 1
+        let hour = comps.hour ?? 0
+        let minute = comps.minute ?? 0
+        let currentYear = cal.component(.year, from: Date())
+        if year == currentYear {
+            return String(format: "%02d/%02d %02d:%02d", month, day, hour, minute)
+        }
+        return String(format: "%04d/%02d/%02d %02d:%02d", year, month, day, hour, minute)
+    }
+
+    static func displayEmail(_ raw: String?, isMasked: Bool, fallback: String) -> String {
+        let trimmed = raw?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
+        guard !trimmed.isEmpty else { return fallback }
+        return isMasked ? AccountQuotaSheet.maskEmail(trimmed) : trimmed
+    }
+
+    static func bucketAccentColor(for rawBucket: String) -> Color {
+        switch rawBucket {
+        case "gemini_5h": return .blue
+        case "gemini_weekly": return .cyan
+        case "claude_5h": return .purple
+        case "claude_weekly": return .indigo
+        case "gemini_4_argon": return .orange
+        default: return .secondary
+        }
+    }
+
+    static func triggerMeta(for rawTrigger: String) -> (label: String, icon: String, color: Color) {
+        switch rawTrigger.lowercased() {
+        case "auto":
+            return (String(localized: "自动切号"), "bolt.fill", .orange)
+        case "manual":
+            return (String(localized: "手动切号"), "hand.tap.fill", .blue)
+        case "external":
+            return (String(localized: "外部切换"), "desktopcomputer", .purple)
+        default:
+            return (rawTrigger, "arrow.left.arrow.right", .secondary)
+        }
+    }
+
+    static func resetKindMeta(for rawKind: String) -> (label: String, icon: String, color: Color) {
+        switch rawKind.lowercased() {
+        case "scheduled":
+            return (String(localized: "定时重置"), "clock.arrow.circlepath", .green)
+        case "bonus_early", "bonus":
+            return (String(localized: "官方加餐"), "gift.fill", .orange)
+        case "rebound":
+            return (String(localized: "额度回弹"), "arrow.up.right.circle.fill", .teal)
+        default:
+            return (rawKind, "arrow.counterclockwise", .secondary)
+        }
+    }
+}
+
+private struct CockpitAnalyticsTabView: View {
+    @Binding var range: CockpitAnalyticsRange
+    let response: CockpitAnalyticsResponse?
+    let isLoading: Bool
+    let errorMessage: String?
+    let isMasked: Bool
+    let onRefresh: () -> Void
+
+    var body: some View {
+        VStack(spacing: 14) {
+            rangeHeaderBar
+
+            if response == nil && isLoading {
+                VStack(spacing: 12) {
+                    ProgressView()
+                    Text("正在加载切号与用量统计...")
+                        .font(.system(size: 13))
+                        .foregroundColor(.secondary)
+                }
+                .frame(maxWidth: .infinity)
+                .padding(.vertical, 48)
+            } else if response == nil, let errorMessage {
+                VStack(spacing: 12) {
+                    Image(systemName: "exclamationmark.triangle.fill")
+                        .font(.system(size: 24))
+                        .foregroundColor(.orange)
+                    Text("加载统计数据失败")
+                        .font(.system(size: 14, weight: .semibold))
+                    Text(errorMessage)
+                        .font(.system(size: 12))
+                        .foregroundColor(.secondary)
+                        .multilineTextAlignment(.center)
+                    Button("重试") {
+                        onRefresh()
+                    }
+                    .buttonStyle(.bordered)
+                }
+                .frame(maxWidth: .infinity)
+                .padding(24)
+                .background(Color(uiColor: .secondarySystemGroupedBackground))
+                .clipShape(RoundedRectangle(cornerRadius: 14, style: .continuous))
+            } else if let resp = response {
+                if let errorMessage {
+                    HStack(spacing: 8) {
+                        Image(systemName: "exclamationmark.circle.fill")
+                            .font(.system(size: 13))
+                            .foregroundColor(.orange)
+                        Text(errorMessage)
+                            .font(.system(size: 11.5))
+                            .foregroundColor(.secondary)
+                            .lineLimit(2)
+                        Spacer()
+                        Button("重试") {
+                            onRefresh()
+                        }
+                        .font(.system(size: 11.5, weight: .semibold))
+                    }
+                    .padding(.horizontal, 12)
+                    .padding(.vertical, 8)
+                    .background(Color.orange.opacity(0.10))
+                    .clipShape(RoundedRectangle(cornerRadius: 10, style: .continuous))
+                }
+
+                if isCompletelyEmpty(resp) {
+                    emptyStateCard
+                } else {
+                    AnalyticsOverviewGridView(response: resp, range: range)
+                    AnalyticsBucketComparisonCard(buckets: resp.buckets)
+                    AnalyticsAccountBreakdownCard(accounts: resp.accounts, isMasked: isMasked)
+                    AnalyticsSwitchHistoryCard(stats: resp.switchStats, events: resp.switches, isMasked: isMasked)
+                    AnalyticsResetHistoryCard(stats: resp.resetStats, events: resp.resets, isMasked: isMasked)
+
+                    if resp.updatedAt > 0 {
+                        Text("统计数据更新于 \(resp.updatedAtDate.formatted(date: .omitted, time: .standard))")
+                            .font(.system(size: 11))
+                            .foregroundColor(.secondary.opacity(0.7))
+                            .padding(.top, 2)
+                    }
+                }
+            } else {
+                VStack(spacing: 12) {
+                    Text("暂无切号与用量统计")
+                        .font(.system(size: 14, weight: .medium))
+                        .foregroundColor(.secondary)
+                    Button("点击加载") {
+                        onRefresh()
+                    }
+                    .buttonStyle(.bordered)
+                }
+                .frame(maxWidth: .infinity)
+                .padding(.vertical, 44)
+            }
+        }
+    }
+
+    private func isCompletelyEmpty(_ resp: CockpitAnalyticsResponse) -> Bool {
+        resp.summary.totalTokens == 0 &&
+            resp.summary.totalQuotaPct == 0 &&
+            resp.switchStats.totalCount == 0 &&
+            resp.resetStats.totalCount == 0 &&
+            resp.buckets.isEmpty &&
+            resp.accounts.isEmpty &&
+            resp.switches.isEmpty &&
+            resp.resets.isEmpty
+    }
+
+    private var rangeHeaderBar: some View {
+        HStack(spacing: 6) {
+            ForEach(CockpitAnalyticsRange.allCases) { item in
+                let isSelected = range == item
+                Button(action: {
+                    guard range != item else { return }
+                    UIImpactFeedbackGenerator(style: .light).impactOccurred()
+                    withAnimation(.easeInOut(duration: 0.16)) {
+                        range = item
+                    }
+                }) {
+                    Text(item.label)
+                        .font(.system(size: 12, weight: isSelected ? .semibold : .medium))
+                        .foregroundColor(isSelected ? .white : .secondary)
+                        .padding(.horizontal, 11)
+                        .padding(.vertical, 6)
+                        .background(
+                            Capsule()
+                                .fill(isSelected ? Color.blue : Color(uiColor: .secondarySystemGroupedBackground))
+                        )
+                        .overlay(
+                            Capsule()
+                                .stroke(isSelected ? Color.clear : Color.primary.opacity(0.06), lineWidth: 0.5)
+                        )
+                }
+                .buttonStyle(.plain)
+            }
+
+            Spacer(minLength: 4)
+
+            Button(action: {
+                UIImpactFeedbackGenerator(style: .light).impactOccurred()
+                onRefresh()
+            }) {
+                Group {
+                    if isLoading {
+                        ProgressView()
+                            .controlSize(.mini)
+                    } else {
+                        Image(systemName: "arrow.clockwise")
+                            .font(.system(size: 12, weight: .semibold))
+                            .foregroundColor(.secondary)
+                    }
+                }
+                .frame(width: 28, height: 28)
+                .background(Color(uiColor: .secondarySystemGroupedBackground))
+                .clipShape(Circle())
+                .overlay(
+                    Circle()
+                        .stroke(Color.primary.opacity(0.06), lineWidth: 0.5)
+                )
+            }
+            .buttonStyle(.plain)
+            .disabled(isLoading)
+            .accessibilityLabel("刷新统计")
+        }
+    }
+
+    private var emptyStateCard: some View {
+        VStack(spacing: 10) {
+            Image(systemName: "chart.bar.doc.horizontal")
+                .font(.system(size: 28))
+                .foregroundColor(.secondary.opacity(0.7))
+            Text("暂无切号与额度统计数据")
+                .font(.system(size: 14, weight: .semibold))
+            Text("随着账号切换、对话消耗和额度重置的发生，网关会自动累计并在此展示 Token 与额度 % 的真实消耗对照。")
+                .font(.system(size: 12))
+                .foregroundColor(.secondary)
+                .multilineTextAlignment(.center)
+                .lineSpacing(2)
+        }
+        .frame(maxWidth: .infinity)
+        .padding(.horizontal, 20)
+        .padding(.vertical, 32)
+        .background(Color(uiColor: .secondarySystemGroupedBackground))
+        .clipShape(RoundedRectangle(cornerRadius: 14, style: .continuous))
+    }
+}
+
+private struct AnalyticsOverviewGridView: View {
+    let response: CockpitAnalyticsResponse
+    let range: CockpitAnalyticsRange
+
+    private let columns = [
+        GridItem(.flexible(), spacing: 8),
+        GridItem(.flexible(), spacing: 8)
+    ]
+
+    var body: some View {
+        let s = response.summary
+        let sw = response.switchStats
+        let rs = response.resetStats
+
+        let switchBadge: String? = range == .all ? nil : String(localized: "期内 \(sw.rangeCount)")
+        let cacheBadge: String? = s.cacheHitRate.map { String(localized: "缓存 \(String(format: "%.0f%%", $0))") }
+        let costBadge: String? = s.totalCostUsd > 0 ? AccountQuotaSheet.formatUSD(s.totalCostUsd) : nil
+        let resetBadge: String? = range == .all ? nil : String(localized: "期内 \(rs.rangeCount)")
+
+        let tokenSub = String(
+            localized: "入 \(AccountQuotaSheet.formatTokensCompact(s.inputTokens)) · 出 \(AccountQuotaSheet.formatTokensCompact(s.outputTokens))"
+        )
+        let switchSub = String(localized: "手动 \(sw.manualCount) · 自动 \(sw.autoCount) · 外部 \(sw.externalCount)")
+        let quotaSub = String(localized: "\(s.accountCount) 账号 · \(s.activeDays) 活跃日")
+        let resetSub = String(localized: "定时 \(rs.scheduledCount) · 加餐 \(rs.bonusCount) · 回弹 \(rs.reboundCount)")
+
+        LazyVGrid(columns: columns, spacing: 8) {
+            kpiCard(
+                title: String(localized: "累计切号次数"),
+                icon: "arrow.left.arrow.right",
+                tint: .indigo,
+                badge: switchBadge,
+                value: String(localized: "\(sw.totalCount) 次"),
+                sub: switchSub
+            )
+            kpiCard(
+                title: String(localized: "实际消耗 Token"),
+                icon: "cpu",
+                tint: .blue,
+                badge: cacheBadge,
+                value: AccountQuotaSheet.formatTokensCompact(s.totalTokens),
+                sub: tokenSub
+            )
+            kpiCard(
+                title: String(localized: "累计消耗额度 %"),
+                icon: "gauge.with.dots.needle.67percent",
+                tint: .orange,
+                badge: costBadge,
+                value: String(format: "%.1f%%", s.totalQuotaPct),
+                sub: quotaSub
+            )
+            kpiCard(
+                title: String(localized: "额度重置次数"),
+                icon: "arrow.counterclockwise.circle",
+                tint: .green,
+                badge: resetBadge,
+                value: String(localized: "\(rs.totalCount) 次"),
+                sub: resetSub
+            )
+        }
+    }
+
+    private func kpiCard(
+        title: String,
+        icon: String,
+        tint: Color,
+        badge: String?,
+        value: String,
+        sub: String
+    ) -> some View {
+        VStack(alignment: .leading, spacing: 5) {
+            HStack(spacing: 4) {
+                Image(systemName: icon)
+                    .font(.system(size: 10, weight: .semibold))
+                    .foregroundColor(tint)
+                Text(title)
+                    .font(.system(size: 11, weight: .medium))
+                    .foregroundColor(.secondary)
+                    .lineLimit(1)
+                Spacer(minLength: 2)
+                if let badge {
+                    Text(badge)
+                        .font(.system(size: 9.5, weight: .semibold, design: .monospaced))
+                        .foregroundColor(tint)
+                        .padding(.horizontal, 5)
+                        .padding(.vertical, 1.5)
+                        .background(tint.opacity(0.12))
+                        .clipShape(Capsule())
+                        .lineLimit(1)
+                }
+            }
+
+            Text(value)
+                .font(.system(size: 18, weight: .bold, design: .monospaced))
+                .monospacedDigit()
+                .foregroundColor(.primary)
+                .lineLimit(1)
+                .minimumScaleFactor(0.8)
+
+            Text(sub)
+                .font(.system(size: 10.5))
+                .foregroundColor(.secondary.opacity(0.85))
+                .lineLimit(1)
+                .minimumScaleFactor(0.8)
+        }
+        .frame(maxWidth: .infinity, alignment: .leading)
+        .padding(.horizontal, 12)
+        .padding(.vertical, 10)
+        .background(Color(uiColor: .secondarySystemGroupedBackground))
+        .clipShape(RoundedRectangle(cornerRadius: 12, style: .continuous))
+        .overlay(
+            RoundedRectangle(cornerRadius: 12, style: .continuous)
+                .stroke(Color.primary.opacity(0.05), lineWidth: 0.5)
+        )
+    }
+}
+
+private struct AnalyticsBucketComparisonCard: View {
+    let buckets: [BucketQuotaUsageStats]
+
+    private var visibleBuckets: [BucketQuotaUsageStats] {
+        buckets
+            .filter { $0.quotaPctConsumed > 0 || $0.tokensConsumed > 0 || $0.resetCount > 0 }
+            .sorted { lhs, rhs in
+                if lhs.canonicalSortIndex != rhs.canonicalSortIndex {
+                    return lhs.canonicalSortIndex < rhs.canonicalSortIndex
+                }
+                return lhs.bucket < rhs.bucket
+            }
+    }
+
+    var body: some View {
+        let items = visibleBuckets
+        let maxQuota = max(1.0, items.map(\.quotaPctConsumed).max() ?? 1.0)
+        let maxTokens = max(Int64(1), items.map(\.tokensConsumed).max() ?? 1)
+
+        VStack(alignment: .leading, spacing: 12) {
+            HStack(spacing: 6) {
+                Image(systemName: "chart.bar.xaxis")
+                    .font(.system(size: 13, weight: .semibold))
+                    .foregroundColor(.blue)
+                Text("实际 Token vs 额度消耗")
+                    .font(.system(size: 14, weight: .semibold))
+                Spacer()
+                Text("按额度桶")
+                    .font(.system(size: 10.5, weight: .medium))
+                    .foregroundColor(.secondary)
+                    .padding(.horizontal, 7)
+                    .padding(.vertical, 2.5)
+                    .background(Color(uiColor: .tertiarySystemFill))
+                    .clipShape(Capsule())
+            }
+
+            if items.isEmpty {
+                Text("当前周期暂无额度桶消耗对照记录")
+                    .font(.system(size: 12))
+                    .foregroundColor(.secondary)
+                    .frame(maxWidth: .infinity, alignment: .center)
+                    .padding(.vertical, 14)
+            } else {
+                VStack(spacing: 10) {
+                    ForEach(items) { item in
+                        bucketRow(item: item, maxQuota: maxQuota, maxTokens: maxTokens)
+                    }
+                }
+            }
+        }
+        .padding(14)
+        .background(Color(uiColor: .secondarySystemGroupedBackground))
+        .clipShape(RoundedRectangle(cornerRadius: 14, style: .continuous))
+        .overlay(
+            RoundedRectangle(cornerRadius: 14, style: .continuous)
+                .stroke(Color.primary.opacity(0.06), lineWidth: 0.5)
+        )
+    }
+
+    private func bucketRow(item: BucketQuotaUsageStats, maxQuota: Double, maxTokens: Int64) -> some View {
+        let accent = AnalyticsDisplayHelpers.bucketAccentColor(for: item.bucket)
+        let quotaFrac = min(1.0, max(0.0, item.quotaPctConsumed / maxQuota))
+        let tokenFrac = min(1.0, max(0.0, Double(item.tokensConsumed) / Double(maxTokens)))
+
+        return VStack(alignment: .leading, spacing: 6) {
+            HStack(spacing: 6) {
+                Circle()
+                    .fill(accent)
+                    .frame(width: 7, height: 7)
+                Text(item.displayLabel)
+                    .font(.system(size: 12.5, weight: .semibold))
+                    .foregroundColor(.primary)
+                    .lineLimit(1)
+
+                Spacer(minLength: 4)
+
+                if let per1 = item.effectiveTokensPer1Pct {
+                    Text("≈ \(AccountQuotaSheet.formatTokensCompact(per1)) / 1%")
+                        .font(.system(size: 10, weight: .semibold, design: .monospaced))
+                        .foregroundColor(accent)
+                        .padding(.horizontal, 6)
+                        .padding(.vertical, 2)
+                        .background(accent.opacity(0.12))
+                        .clipShape(Capsule())
+                }
+
+                if item.resetCount > 0 {
+                    Text("重置 \(item.resetCount) 次")
+                        .font(.system(size: 10, weight: .medium))
+                        .foregroundColor(.green)
+                        .padding(.horizontal, 6)
+                        .padding(.vertical, 2)
+                        .background(Color.green.opacity(0.12))
+                        .clipShape(Capsule())
+                }
+            }
+
+            HStack(spacing: 8) {
+                HStack(spacing: 3) {
+                    Text("消耗额度")
+                        .font(.system(size: 11))
+                        .foregroundColor(.secondary)
+                    Text(String(format: "%.1f%%", item.quotaPctConsumed))
+                        .font(.system(size: 12, weight: .bold, design: .monospaced))
+                        .monospacedDigit()
+                        .foregroundColor(accent)
+                }
+
+                Spacer()
+
+                HStack(spacing: 3) {
+                    Text("实际消耗")
+                        .font(.system(size: 11))
+                        .foregroundColor(.secondary)
+                    Text("\(AccountQuotaSheet.formatTokensCompact(item.tokensConsumed)) tokens")
+                        .font(.system(size: 12, weight: .bold, design: .monospaced))
+                        .monospacedDigit()
+                        .foregroundColor(.primary)
+                }
+            }
+
+            VStack(spacing: 3) {
+                GeometryReader { geo in
+                    ZStack(alignment: .leading) {
+                        Capsule()
+                            .fill(accent.opacity(0.12))
+                        Capsule()
+                            .fill(accent)
+                            .frame(width: max(item.quotaPctConsumed > 0 ? 4 : 0, geo.size.width * CGFloat(quotaFrac)))
+                    }
+                }
+                .frame(height: 4.5)
+
+                GeometryReader { geo in
+                    ZStack(alignment: .leading) {
+                        Capsule()
+                            .fill(Color.primary.opacity(0.07))
+                        Capsule()
+                            .fill(accent.opacity(0.5))
+                            .frame(width: max(item.tokensConsumed > 0 ? 4 : 0, geo.size.width * CGFloat(tokenFrac)))
+                    }
+                }
+                .frame(height: 3.5)
+            }
+
+            if item.inputTokens > 0 || item.outputTokens > 0 || item.cacheReadTokens > 0 || item.steps > 0 {
+                HStack(spacing: 6) {
+                    Text("In \(AccountQuotaSheet.formatTokensCompact(item.inputTokens)) · Cache \(AccountQuotaSheet.formatTokensCompact(item.cacheReadTokens)) · Out \(AccountQuotaSheet.formatTokensCompact(item.outputTokens))")
+                        .font(.system(size: 10, design: .monospaced))
+                        .foregroundColor(.secondary.opacity(0.85))
+                        .lineLimit(1)
+                        .minimumScaleFactor(0.8)
+                    Spacer(minLength: 4)
+                    if item.steps > 0 {
+                        Text("\(item.steps) 步")
+                            .font(.system(size: 10, design: .monospaced))
+                            .foregroundColor(.secondary.opacity(0.85))
+                    }
+                }
+            }
+        }
+        .padding(10)
+        .background(Color(uiColor: .tertiarySystemGroupedBackground))
+        .clipShape(RoundedRectangle(cornerRadius: 10, style: .continuous))
+    }
+}
+
+private struct AnalyticsAccountBreakdownCard: View {
+    let accounts: [AccountUsageSummary]
+    let isMasked: Bool
+    @State private var expandedIds: Set<String> = []
+
+    var body: some View {
+        VStack(alignment: .leading, spacing: 10) {
+            HStack(spacing: 6) {
+                Image(systemName: "person.2.fill")
+                    .font(.system(size: 13, weight: .semibold))
+                    .foregroundColor(.indigo)
+                Text("按账号用量与切号统计")
+                    .font(.system(size: 14, weight: .semibold))
+                Spacer()
+                Text("\(accounts.count) 账号")
+                    .font(.system(size: 10.5, weight: .medium))
+                    .foregroundColor(.secondary)
+                    .padding(.horizontal, 7)
+                    .padding(.vertical, 2.5)
+                    .background(Color(uiColor: .tertiarySystemFill))
+                    .clipShape(Capsule())
+            }
+
+            if accounts.isEmpty {
+                Text("当前周期暂无按账号归因的统计记录")
+                    .font(.system(size: 12))
+                    .foregroundColor(.secondary)
+                    .frame(maxWidth: .infinity, alignment: .center)
+                    .padding(.vertical, 14)
+            } else {
+                VStack(spacing: 8) {
+                    ForEach(accounts) { acc in
+                        accountRow(acc)
+                    }
+                }
+            }
+        }
+        .padding(14)
+        .background(Color(uiColor: .secondarySystemGroupedBackground))
+        .clipShape(RoundedRectangle(cornerRadius: 14, style: .continuous))
+        .overlay(
+            RoundedRectangle(cornerRadius: 14, style: .continuous)
+                .stroke(Color.primary.opacity(0.06), lineWidth: 0.5)
+        )
+    }
+
+    private func accountDisplayName(_ acc: AccountUsageSummary) -> String {
+        if let email = acc.accountEmail, !email.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
+            return isMasked ? AccountQuotaSheet.maskEmail(email) : email
+        }
+        if acc.accountKey == "unattributed" || acc.accountKey.isEmpty {
+            return String(localized: "未归因会话")
+        }
+        return isMasked ? AccountQuotaSheet.maskEmail(acc.accountKey) : acc.accountKey
+    }
+
+    private func accountRow(_ acc: AccountUsageSummary) -> some View {
+        let isExpanded = expandedIds.contains(acc.id)
+        let sortedModels = acc.models.sorted { lhs, rhs in
+            if lhs.totalTokens != rhs.totalTokens { return lhs.totalTokens > rhs.totalTokens }
+            return lhs.model < rhs.model
+        }
+        let sortedBuckets = acc.buckets
+            .filter { $0.quotaPctConsumed > 0 || $0.tokensConsumed > 0 || $0.resetCount > 0 }
+            .sorted { $0.canonicalSortIndex < $1.canonicalSortIndex }
+
+        return VStack(alignment: .leading, spacing: 8) {
+            Button(action: {
+                UIImpactFeedbackGenerator(style: .light).impactOccurred()
+                withAnimation(.easeInOut(duration: 0.18)) {
+                    if isExpanded {
+                        expandedIds.remove(acc.id)
+                    } else {
+                        expandedIds.insert(acc.id)
+                    }
+                }
+            }) {
+                VStack(alignment: .leading, spacing: 6) {
+                    HStack(spacing: 6) {
+                        Text(accountDisplayName(acc))
+                            .font(.system(size: 13, weight: .semibold))
+                            .foregroundColor(.primary)
+                            .lineLimit(1)
+                            .truncationMode(.middle)
+                        Spacer(minLength: 4)
+                        Text(String(format: "%.1f%%", acc.totalQuotaPct))
+                            .font(.system(size: 11.5, weight: .bold, design: .monospaced))
+                            .foregroundColor(.orange)
+                            .padding(.horizontal, 6)
+                            .padding(.vertical, 2)
+                            .background(Color.orange.opacity(0.12))
+                            .clipShape(Capsule())
+                        Image(systemName: "chevron.right")
+                            .font(.system(size: 10.5, weight: .semibold))
+                            .foregroundColor(.secondary)
+                            .rotationEffect(.degrees(isExpanded ? 90 : 0))
+                    }
+
+                    HStack(spacing: 6) {
+                        Text("\(AccountQuotaSheet.formatTokensCompact(acc.totalTokens)) tokens")
+                            .font(.system(size: 11.5, weight: .semibold, design: .monospaced))
+                            .foregroundColor(.blue)
+                        if acc.costUsd > 0 {
+                            Text("· \(AccountQuotaSheet.formatUSD(acc.costUsd))")
+                                .font(.system(size: 10.5, design: .monospaced))
+                                .foregroundColor(.secondary)
+                        }
+                        Spacer(minLength: 4)
+                        microBadge(text: "切入 \(acc.switchInCount)", color: .green)
+                        microBadge(text: "切出 \(acc.switchOutCount)", color: .orange)
+                        if acc.resetCount > 0 {
+                            microBadge(text: "重置 \(acc.resetCount)", color: .teal)
+                        }
+                    }
+                }
+                .contentShape(Rectangle())
+            }
+            .buttonStyle(.plain)
+
+            if isExpanded {
+                VStack(alignment: .leading, spacing: 8) {
+                    Divider()
+
+                    HStack {
+                        tokenMiniCell(label: "Input", value: AccountQuotaSheet.formatTokensCompact(acc.inputTokens))
+                        Spacer()
+                        tokenMiniCell(label: "Cache", value: AccountQuotaSheet.formatTokensCompact(acc.cacheReadTokens))
+                        Spacer()
+                        tokenMiniCell(label: "Output", value: AccountQuotaSheet.formatTokensCompact(acc.outputTokens))
+                        Spacer()
+                        tokenMiniCell(label: "Thinking", value: AccountQuotaSheet.formatTokensCompact(acc.thinkingTokens))
+                    }
+
+                    if !sortedBuckets.isEmpty {
+                        Divider()
+                        VStack(alignment: .leading, spacing: 5) {
+                            Text("额度桶对照")
+                                .font(.system(size: 10.5, weight: .semibold))
+                                .foregroundColor(.secondary)
+                            ForEach(sortedBuckets) { b in
+                                let accent = AnalyticsDisplayHelpers.bucketAccentColor(for: b.bucket)
+                                HStack(spacing: 6) {
+                                    Circle()
+                                        .fill(accent)
+                                        .frame(width: 5.5, height: 5.5)
+                                    Text(b.displayLabel)
+                                        .font(.system(size: 11, weight: .medium))
+                                        .foregroundColor(.primary)
+                                    Spacer(minLength: 4)
+                                    Text(String(format: "%.1f%%", b.quotaPctConsumed))
+                                        .font(.system(size: 11, weight: .semibold, design: .monospaced))
+                                        .foregroundColor(accent)
+                                    Text("·")
+                                        .foregroundColor(.secondary)
+                                    Text(AccountQuotaSheet.formatTokensCompact(b.tokensConsumed))
+                                        .font(.system(size: 11, design: .monospaced))
+                                        .foregroundColor(.primary)
+                                    if let per1 = b.effectiveTokensPer1Pct {
+                                        Text("(≈\(AccountQuotaSheet.formatTokensCompact(per1))/1%)")
+                                            .font(.system(size: 9.5, design: .monospaced))
+                                            .foregroundColor(.secondary)
+                                    }
+                                }
+                            }
+                        }
+                    }
+
+                    if !sortedModels.isEmpty {
+                        Divider()
+                        VStack(alignment: .leading, spacing: 5) {
+                            Text("模型明细")
+                                .font(.system(size: 10.5, weight: .semibold))
+                                .foregroundColor(.secondary)
+                            ForEach(sortedModels) { m in
+                                HStack(spacing: 6) {
+                                    Text(m.model)
+                                        .font(.system(size: 11))
+                                        .foregroundColor(.primary)
+                                        .lineLimit(1)
+                                        .truncationMode(.tail)
+                                    Spacer(minLength: 4)
+                                    Text(AccountQuotaSheet.formatTokensCompact(m.totalTokens))
+                                        .font(.system(size: 11, weight: .semibold, design: .monospaced))
+                                        .foregroundColor(.blue)
+                                    if m.costUsd > 0 {
+                                        Text(AccountQuotaSheet.formatUSD(m.costUsd))
+                                            .font(.system(size: 10, design: .monospaced))
+                                            .foregroundColor(.secondary)
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+                .transition(.opacity)
+            }
+        }
+        .padding(10)
+        .background(Color(uiColor: .tertiarySystemGroupedBackground))
+        .clipShape(RoundedRectangle(cornerRadius: 10, style: .continuous))
+    }
+
+    private func microBadge(text: String, color: Color) -> some View {
+        Text(text)
+            .font(.system(size: 9.5, weight: .semibold))
+            .monospacedDigit()
+            .foregroundColor(color)
+            .padding(.horizontal, 5.5)
+            .padding(.vertical, 2)
+            .background(color.opacity(0.12))
+            .clipShape(Capsule())
+    }
+
+    private func tokenMiniCell(label: String, value: String) -> some View {
+        VStack(alignment: .leading, spacing: 1.5) {
+            Text(label)
+                .font(.system(size: 9.5))
+                .foregroundColor(.secondary)
+            Text(value)
+                .font(.system(size: 11.5, weight: .semibold, design: .monospaced))
+                .foregroundColor(.primary)
+        }
+    }
+}
+
+private struct AnalyticsSwitchHistoryCard: View {
+    let stats: AccountSwitchStats
+    let events: [AccountSwitchEvent]
+    let isMasked: Bool
+    @State private var showAll: Bool = false
+
+    private let previewLimit = 8
+
+    var body: some View {
+        let displayed = showAll ? events : Array(events.prefix(previewLimit))
+
+        VStack(alignment: .leading, spacing: 10) {
+            HStack(spacing: 6) {
+                Image(systemName: "arrow.left.arrow.right.circle.fill")
+                    .font(.system(size: 14, weight: .semibold))
+                    .foregroundColor(.indigo)
+                Text("账号切换记录")
+                    .font(.system(size: 14, weight: .semibold))
+                Spacer()
+                Text("累计 \(stats.totalCount) 次")
+                    .font(.system(size: 11, weight: .semibold, design: .monospaced))
+                    .foregroundColor(.indigo)
+                    .padding(.horizontal, 7)
+                    .padding(.vertical, 2.5)
+                    .background(Color.indigo.opacity(0.12))
+                    .clipShape(Capsule())
+            }
+
+            HStack(spacing: 6) {
+                statPill(label: "手动 \(stats.manualCount)", color: .blue)
+                statPill(label: "自动 \(stats.autoCount)", color: .orange)
+                statPill(label: "外部 \(stats.externalCount)", color: .purple)
+                Spacer()
+            }
+
+            if events.isEmpty {
+                Text("当前时间范围内暂无账号切换记录")
+                    .font(.system(size: 12))
+                    .foregroundColor(.secondary)
+                    .frame(maxWidth: .infinity, alignment: .center)
+                    .padding(.vertical, 14)
+            } else {
+                VStack(spacing: 8) {
+                    ForEach(displayed) { ev in
+                        switchEventRow(ev)
+                    }
+                }
+
+                if events.count > previewLimit {
+                    Button(action: {
+                        withAnimation(.easeInOut(duration: 0.2)) {
+                            showAll.toggle()
+                        }
+                    }) {
+                        HStack(spacing: 4) {
+                            Text(showAll ? String(localized: "收起记录") : String(localized: "展开全部 \(events.count) 条记录"))
+                                .font(.system(size: 11.5, weight: .medium))
+                            Image(systemName: showAll ? "chevron.up" : "chevron.down")
+                                .font(.system(size: 10, weight: .semibold))
+                        }
+                        .foregroundColor(.blue)
+                        .frame(maxWidth: .infinity)
+                        .padding(.top, 4)
+                    }
+                    .buttonStyle(.plain)
+                }
+            }
+        }
+        .padding(14)
+        .background(Color(uiColor: .secondarySystemGroupedBackground))
+        .clipShape(RoundedRectangle(cornerRadius: 14, style: .continuous))
+        .overlay(
+            RoundedRectangle(cornerRadius: 14, style: .continuous)
+                .stroke(Color.primary.opacity(0.06), lineWidth: 0.5)
+        )
+    }
+
+    private func statPill(label: String, color: Color) -> some View {
+        Text(label)
+            .font(.system(size: 10.5, weight: .semibold))
+            .monospacedDigit()
+            .foregroundColor(color)
+            .padding(.horizontal, 7)
+            .padding(.vertical, 3)
+            .background(color.opacity(0.11))
+            .clipShape(Capsule())
+    }
+
+    private func switchEventRow(_ ev: AccountSwitchEvent) -> some View {
+        let meta = AnalyticsDisplayHelpers.triggerMeta(for: ev.trigger)
+        let fromText = AnalyticsDisplayHelpers.displayEmail(
+            ev.fromEmail,
+            isMasked: isMasked,
+            fallback: ev.fromAccountId ?? String(localized: "初始账号")
+        )
+        let toText = AnalyticsDisplayHelpers.displayEmail(
+            ev.toEmail,
+            isMasked: isMasked,
+            fallback: ev.toAccountId ?? String(localized: "未知账号")
+        )
+        let quotaTransitionText: String? = {
+            if let fromPct = ev.fromRemainingPct, let toPct = ev.toRemainingPct {
+                return "\(String(format: "%.1f%%", fromPct)) → \(String(format: "%.1f%%", toPct))"
+            } else if let toPct = ev.toRemainingPct {
+                return "→ \(String(format: "%.1f%%", toPct))"
+            } else if let fromPct = ev.fromRemainingPct {
+                return "\(String(format: "%.1f%%", fromPct)) →"
+            }
+            return nil
+        }()
+
+        return VStack(alignment: .leading, spacing: 6) {
+            HStack(spacing: 5) {
+                HStack(spacing: 3) {
+                    Image(systemName: meta.icon)
+                        .font(.system(size: 9, weight: .bold))
+                    Text(meta.label)
+                        .font(.system(size: 10, weight: .semibold))
+                }
+                .foregroundColor(meta.color)
+                .padding(.horizontal, 6)
+                .padding(.vertical, 2)
+                .background(meta.color.opacity(0.13))
+                .clipShape(Capsule())
+
+                if ev.switchIndex > 0 {
+                    Text("#\(ev.switchIndex)")
+                        .font(.system(size: 10, weight: .semibold, design: .monospaced))
+                        .foregroundColor(.secondary)
+                }
+
+                if let bucket = ev.targetBucket, !bucket.isEmpty {
+                    let bColor = AnalyticsDisplayHelpers.bucketAccentColor(for: bucket)
+                    Text(BucketQuotaUsageStats.displayLabel(for: bucket))
+                        .font(.system(size: 9.5, weight: .medium))
+                        .foregroundColor(bColor)
+                        .padding(.horizontal, 5.5)
+                        .padding(.vertical, 1.5)
+                        .background(bColor.opacity(0.10))
+                        .clipShape(Capsule())
+                }
+
+                Spacer(minLength: 4)
+
+                Text(AnalyticsDisplayHelpers.formatDateTime(ev.timestampDate))
+                    .font(.system(size: 10.5, design: .monospaced))
+                    .foregroundColor(.secondary)
+            }
+
+            HStack(spacing: 5) {
+                Text(fromText)
+                    .font(.system(size: 12, weight: .medium))
+                    .foregroundColor(.secondary)
+                    .lineLimit(1)
+                    .truncationMode(.middle)
+                Image(systemName: "arrow.right")
+                    .font(.system(size: 9.5, weight: .bold))
+                    .foregroundColor(.blue)
+                Text(toText)
+                    .font(.system(size: 12, weight: .semibold))
+                    .foregroundColor(.primary)
+                    .lineLimit(1)
+                    .truncationMode(.middle)
+                Spacer(minLength: 2)
+            }
+
+            if quotaTransitionText != nil || !(ev.reason?.isEmpty ?? true) {
+                HStack(alignment: .top, spacing: 6) {
+                    if let quotaTransitionText {
+                        Text(quotaTransitionText)
+                            .font(.system(size: 10.5, weight: .semibold, design: .monospaced))
+                            .monospacedDigit()
+                            .foregroundColor(.green)
+                            .padding(.horizontal, 6)
+                            .padding(.vertical, 2)
+                            .background(Color.green.opacity(0.12))
+                            .clipShape(Capsule())
+                            .fixedSize(horizontal: true, vertical: false)
+                    }
+                    if let reason = ev.reason, !reason.isEmpty {
+                        Text(reason)
+                            .font(.system(size: 11))
+                            .foregroundColor(.secondary)
+                            .fixedSize(horizontal: false, vertical: true)
+                    }
+                }
+            }
+        }
+        .padding(10)
+        .background(Color(uiColor: .tertiarySystemGroupedBackground))
+        .clipShape(RoundedRectangle(cornerRadius: 10, style: .continuous))
+    }
+}
+
+private struct AnalyticsResetHistoryCard: View {
+    let stats: QuotaResetStats
+    let events: [QuotaResetEvent]
+    let isMasked: Bool
+    @State private var showAll: Bool = false
+
+    private let previewLimit = 8
+
+    var body: some View {
+        let displayed = showAll ? events : Array(events.prefix(previewLimit))
+
+        VStack(alignment: .leading, spacing: 10) {
+            HStack(spacing: 6) {
+                Image(systemName: "arrow.counterclockwise.circle.fill")
+                    .font(.system(size: 14, weight: .semibold))
+                    .foregroundColor(.green)
+                Text("额度重置记录")
+                    .font(.system(size: 14, weight: .semibold))
+                Spacer()
+                Text("累计 \(stats.totalCount) 次")
+                    .font(.system(size: 11, weight: .semibold, design: .monospaced))
+                    .foregroundColor(.green)
+                    .padding(.horizontal, 7)
+                    .padding(.vertical, 2.5)
+                    .background(Color.green.opacity(0.12))
+                    .clipShape(Capsule())
+            }
+
+            HStack(spacing: 6) {
+                statPill(label: "定时 \(stats.scheduledCount)", color: .green)
+                statPill(label: "加餐 \(stats.bonusCount)", color: .orange)
+                statPill(label: "回弹 \(stats.reboundCount)", color: .teal)
+                Spacer()
+            }
+
+            if events.isEmpty {
+                Text("当前时间范围内暂无额度重置记录")
+                    .font(.system(size: 12))
+                    .foregroundColor(.secondary)
+                    .frame(maxWidth: .infinity, alignment: .center)
+                    .padding(.vertical, 14)
+            } else {
+                VStack(spacing: 8) {
+                    ForEach(displayed) { ev in
+                        resetEventRow(ev)
+                    }
+                }
+
+                if events.count > previewLimit {
+                    Button(action: {
+                        withAnimation(.easeInOut(duration: 0.2)) {
+                            showAll.toggle()
+                        }
+                    }) {
+                        HStack(spacing: 4) {
+                            Text(showAll ? String(localized: "收起记录") : String(localized: "展开全部 \(events.count) 条记录"))
+                                .font(.system(size: 11.5, weight: .medium))
+                            Image(systemName: showAll ? "chevron.up" : "chevron.down")
+                                .font(.system(size: 10, weight: .semibold))
+                        }
+                        .foregroundColor(.blue)
+                        .frame(maxWidth: .infinity)
+                        .padding(.top, 4)
+                    }
+                    .buttonStyle(.plain)
+                }
+            }
+        }
+        .padding(14)
+        .background(Color(uiColor: .secondarySystemGroupedBackground))
+        .clipShape(RoundedRectangle(cornerRadius: 14, style: .continuous))
+        .overlay(
+            RoundedRectangle(cornerRadius: 14, style: .continuous)
+                .stroke(Color.primary.opacity(0.06), lineWidth: 0.5)
+        )
+    }
+
+    private func statPill(label: String, color: Color) -> some View {
+        Text(label)
+            .font(.system(size: 10.5, weight: .semibold))
+            .monospacedDigit()
+            .foregroundColor(color)
+            .padding(.horizontal, 7)
+            .padding(.vertical, 3)
+            .background(color.opacity(0.11))
+            .clipShape(Capsule())
+    }
+
+    private func resetEventRow(_ ev: QuotaResetEvent) -> some View {
+        let kindMeta = AnalyticsDisplayHelpers.resetKindMeta(for: ev.resetKind)
+        let bucketColor = AnalyticsDisplayHelpers.bucketAccentColor(for: ev.bucket)
+        let emailText = AnalyticsDisplayHelpers.displayEmail(
+            ev.accountEmail,
+            isMasked: isMasked,
+            fallback: ev.accountId ?? String(localized: "当前账号")
+        )
+
+        return VStack(alignment: .leading, spacing: 6) {
+            HStack(spacing: 5) {
+                HStack(spacing: 3) {
+                    Image(systemName: kindMeta.icon)
+                        .font(.system(size: 9, weight: .bold))
+                    Text(kindMeta.label)
+                        .font(.system(size: 10, weight: .semibold))
+                }
+                .foregroundColor(kindMeta.color)
+                .padding(.horizontal, 6)
+                .padding(.vertical, 2)
+                .background(kindMeta.color.opacity(0.13))
+                .clipShape(Capsule())
+
+                Text(BucketQuotaUsageStats.displayLabel(for: ev.bucket))
+                    .font(.system(size: 10, weight: .semibold))
+                    .foregroundColor(bucketColor)
+                    .padding(.horizontal, 6)
+                    .padding(.vertical, 2)
+                    .background(bucketColor.opacity(0.12))
+                    .clipShape(Capsule())
+
+                Spacer(minLength: 4)
+
+                Text(AnalyticsDisplayHelpers.formatDateTime(ev.timestampDate))
+                    .font(.system(size: 10.5, design: .monospaced))
+                    .foregroundColor(.secondary)
+            }
+
+            HStack(spacing: 6) {
+                Text(emailText)
+                    .font(.system(size: 12, weight: .semibold))
+                    .foregroundColor(.primary)
+                    .lineLimit(1)
+                    .truncationMode(.middle)
+
+                Spacer(minLength: 4)
+
+                HStack(spacing: 3) {
+                    Text(String(format: "%.1f%%", ev.beforePct))
+                    Image(systemName: "arrow.right")
+                        .font(.system(size: 8.5, weight: .bold))
+                    Text(String(format: "%.1f%%", ev.afterPct))
+                }
+                .font(.system(size: 11, weight: .bold, design: .monospaced))
+                .monospacedDigit()
+                .foregroundColor(kindMeta.color)
+                .padding(.horizontal, 7)
+                .padding(.vertical, 2.5)
+                .background(kindMeta.color.opacity(0.12))
+                .clipShape(Capsule())
+            }
+
+            if ev.priorWindowUsedPct > 0 || ev.priorWindowTokens > 0 {
+                HStack(spacing: 4) {
+                    Image(systemName: "clock.badge.checkmark")
+                        .font(.system(size: 10))
+                        .foregroundColor(.secondary.opacity(0.8))
+                    let stepsPart = ev.priorWindowSteps > 0 ? " · \(ev.priorWindowSteps) 步" : ""
+                    Text("上一周期消耗 \(String(format: "%.1f%%", ev.priorWindowUsedPct)) · \(AccountQuotaSheet.formatTokensCompact(ev.priorWindowTokens)) tokens\(stepsPart)")
+                        .font(.system(size: 11, design: .monospaced))
+                        .foregroundColor(.secondary)
+                        .lineLimit(2)
+                }
+            }
+        }
+        .padding(10)
+        .background(Color(uiColor: .tertiarySystemGroupedBackground))
+        .clipShape(RoundedRectangle(cornerRadius: 10, style: .continuous))
     }
 }

@@ -169,8 +169,9 @@ func (p *Proxy) callListBackgroundTasksUpstream(ctx context.Context, port int, t
 	seen := make(map[string]bool, len(parsed.Tasks))
 	out := make([]GlobalBackgroundTaskItem, 0, len(parsed.Tasks))
 	for _, entry := range parsed.Tasks {
-		cid := strings.TrimSpace(firstNonEmptyStr(entry.ConversationID, entry.Conversation2))
-		if cid == "" || IsDeletedCascade(cid) {
+		rawCID := strings.TrimSpace(firstNonEmptyStr(entry.ConversationID, entry.Conversation2))
+		cid := ResolveVisibleRootCascadeID(rawCID)
+		if cid == "" || IsDeletedCascade(cid) || IsDeletedCascade(rawCID) {
 			continue
 		}
 		t := entry.Task

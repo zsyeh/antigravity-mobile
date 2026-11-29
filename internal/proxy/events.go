@@ -53,6 +53,14 @@ type eventsFrame struct {
 	TS        int64  `json:"ts,omitempty"`        // server unix ms (beat/hello)
 	Desktop   string `json:"desktop,omitempty"`   // ok | down | unknown (beat/hello)
 	Unchanged bool   `json:"unchanged,omitempty"` // true on hello when client's sinceRev matches current rev
+	Revision  int64  `json:"revision,omitempty"`  // folders revision (folders_changed)
+	UpdatedAt string `json:"updatedAt,omitempty"` // folders updatedAt (folders_changed)
+}
+
+type foldersChangedFrame struct {
+	Type      string `json:"type"`
+	Revision  int64  `json:"revision"`
+	UpdatedAt string `json:"updatedAt,omitempty"`
 }
 
 // desktopState reports whether the desktop language_server is reachable: "ok", "down" or "unknown"
@@ -68,20 +76,23 @@ func (p *Proxy) desktopState() string {
 }
 
 type eventSub struct {
-	wake chan struct{} // capacity 1: bursts of changes coalesce into one frame
+	wake        chan struct{} // capacity 1: bursts of changes coalesce into one frame
+	foldersWake chan struct{} // capacity 1: bursts of folder changes coalesce into latest revision
 }
 
 // eventsHub fans change notifications out to subscribers. The zero value is ready to use.
 type eventsHub struct {
-	mu              sync.Mutex
-	subs            map[*eventSub]struct{}
-	rev             uint64
-	sig             uint64
-	hasSig          bool
-	lastKnownSig    uint64
-	hasLastKnownSig bool
-	cancel          context.CancelFunc
-	nudge           chan struct{}
+	mu               sync.Mutex
+	subs             map[*eventSub]struct{}
+	rev              uint64
+	sig              uint64
+	hasSig           bool
+	lastKnownSig     uint64
+	hasLastKnownSig  bool
+	foldersRev       int64
+	foldersUpdatedAt string
+	cancel           context.CancelFunc
+	nudge            chan struct{}
 }
 
 func (h *eventsHub) currentRev() uint64 {
@@ -98,7 +109,10 @@ func (h *eventsHub) currentRevAndHasSig() (uint64, bool) {
 
 // subscribe registers a subscriber; the first one starts the detector via start.
 func (h *eventsHub) subscribe(start func(ctx context.Context, nudge <-chan struct{})) (*eventSub, func()) {
-	s := &eventSub{wake: make(chan struct{}, 1)}
+	s := &eventSub{
+		wake:        make(chan struct{}, 1),
+		foldersWake: make(chan struct{}, 1),
+	}
 	h.mu.Lock()
 	if h.subs == nil {
 		h.subs = make(map[*eventSub]struct{})
@@ -165,6 +179,30 @@ func (h *eventsHub) requestCheck() {
 	case n <- struct{}{}:
 	default:
 	}
+}
+
+// BroadcastFoldersChanged notifies all connected /gateway/events subscribers that
+// conversation folders were updated, coalescing rapid bursts to the latest revision.
+func (h *eventsHub) BroadcastFoldersChanged(revision int64, updatedAt string) {
+	h.mu.Lock()
+	h.foldersRev = revision
+	h.foldersUpdatedAt = updatedAt
+	for s := range h.subs {
+		if s.foldersWake == nil {
+			continue
+		}
+		select {
+		case s.foldersWake <- struct{}{}:
+		default:
+		}
+	}
+	h.mu.Unlock()
+}
+
+func (h *eventsHub) currentFoldersState() (int64, string) {
+	h.mu.Lock()
+	defer h.mu.Unlock()
+	return h.foldersRev, h.foldersUpdatedAt
 }
 
 // listSignature hashes the visible-relevant state of every non-deleted cascade in a raw
@@ -295,11 +333,14 @@ func (p *Proxy) HandleEvents(w http.ResponseWriter, r *http.Request) {
 	defer unsubscribe()
 
 	var writeMu sync.Mutex
-	write := func(f eventsFrame) error {
+	writeAny := func(v any) error {
 		writeMu.Lock()
 		defer writeMu.Unlock()
 		_ = conn.SetWriteDeadline(time.Now().Add(eventsWriteTimeout))
-		return conn.WriteJSON(f)
+		return conn.WriteJSON(v)
+	}
+	write := func(f eventsFrame) error {
+		return writeAny(f)
 	}
 
 	closed := make(chan struct{})
@@ -352,6 +393,15 @@ func (p *Proxy) HandleEvents(w http.ResponseWriter, r *http.Request) {
 			return
 		case <-sub.wake:
 			if err := write(eventsFrame{Type: "changed", Rev: p.events.currentRev()}); err != nil {
+				return
+			}
+		case <-sub.foldersWake:
+			rev, updatedAt := p.events.currentFoldersState()
+			if err := writeAny(foldersChangedFrame{
+				Type:      "folders_changed",
+				Revision:  rev,
+				UpdatedAt: updatedAt,
+			}); err != nil {
 				return
 			}
 		case <-beatTick.C:

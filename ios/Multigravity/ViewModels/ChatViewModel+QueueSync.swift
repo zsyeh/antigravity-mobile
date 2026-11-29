@@ -703,6 +703,7 @@ extension ChatViewModel {
                 draftKeysToPurge.insert("draft_project_\(project.id)")
                 
                 for key in draftKeysToPurge {
+                    ConversationFolderStore.shared.migrateConversationId(from: key, to: newCascadeId)
                     self.cacheManager.deleteLocalDraftSession(id: key)
                     self.cacheManager.clearDraft(key: key)
                     self.cacheManager.clearDraftImages(key: key)
@@ -870,6 +871,7 @@ extension ChatViewModel {
         draftKeysToPurge.insert("draft_project_\(resolvedProject.id)")
 
         for key in draftKeysToPurge {
+            ConversationFolderStore.shared.migrateConversationId(from: key, to: newCascadeId)
             self.cacheManager.deleteLocalDraftSession(id: key)
             self.cacheManager.clearDraft(key: key)
             self.cacheManager.clearDraftImages(key: key)

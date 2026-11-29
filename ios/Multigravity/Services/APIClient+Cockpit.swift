@@ -113,5 +113,39 @@ extension APIClient {
         }
         return try JSONDecoder().decode(AutoSwitchResponse.self, from: data)
     }
-    
+
+    public func fetchCockpitAnalytics(
+        baseURL: URL,
+        range: String = "7d",
+        account: String? = nil,
+        limit: Int = 50
+    ) async throws -> CockpitAnalyticsResponse {
+        var comps = URLComponents(
+            url: baseURL.appendingPathComponent("api/v1/cockpit/analytics"),
+            resolvingAgainstBaseURL: true
+        )
+        var queryItems: [URLQueryItem] = [
+            URLQueryItem(name: "range", value: range),
+            URLQueryItem(name: "limit", value: String(limit))
+        ]
+        if let account = account?.trimmingCharacters(in: .whitespacesAndNewlines), !account.isEmpty {
+            queryItems.append(URLQueryItem(name: "account", value: account))
+        }
+        comps?.queryItems = queryItems
+        guard let url = comps?.url else { throw APIError.invalidURL }
+
+        var request = URLRequest(url: url)
+        request.httpMethod = "GET"
+        request.timeoutInterval = 15
+
+        let (data, response) = try await transport.send(request: request)
+        guard let httpResp = response as? HTTPURLResponse else {
+            throw APIError.networkError("Invalid response type")
+        }
+        guard (200...299).contains(httpResp.statusCode) else {
+            let msg = String(data: data, encoding: .utf8) ?? "HTTP \(httpResp.statusCode)"
+            throw APIError.serverError(statusCode: httpResp.statusCode, message: msg)
+        }
+        return try JSONDecoder().decode(CockpitAnalyticsResponse.self, from: data)
+    }
 }

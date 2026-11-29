@@ -1178,6 +1178,7 @@
               <span class="actionsheet-title">${_esc(title || _t("会话操作"))}</span>
             </div>
             <button type="button" class="ios-actionsheet-btn" id="p4-cm-rename">${_esc(_t("重命名会话"))}</button>
+            ${window.FoldersRelay?.openAssignFolderModal ? `<button type="button" class="ios-actionsheet-btn" id="p4-cm-folder">${_esc(_t("归入分类"))}</button>` : ""}
             <button type="button" class="ios-actionsheet-btn" id="p4-cm-star">${_esc(isStarred ? _t("取消星标") : _t("星标会话"))}</button>
             <button type="button" class="ios-actionsheet-btn" id="p4-cm-archive">${_esc(isArchived ? _t("取消归档") : _t("归档会话"))}</button>
             <button type="button" class="ios-actionsheet-btn destructive" id="p4-cm-delete">${_esc(_t("删除会话"))}</button>
@@ -1193,6 +1194,10 @@
       document.getElementById("p4-cm-rename")?.addEventListener("click", () => {
         close();
         if (typeof openRenameAlert === "function") openRenameAlert(id, title);
+      });
+      document.getElementById("p4-cm-folder")?.addEventListener("click", () => {
+        close();
+        window.FoldersRelay?.openAssignFolderModal?.(id, title);
       });
       document.getElementById("p4-cm-star")?.addEventListener("click", () => {
         close();

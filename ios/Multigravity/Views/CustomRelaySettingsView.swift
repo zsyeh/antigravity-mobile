@@ -13,6 +13,7 @@ public struct CustomRelayConfigResponse: Codable, Sendable {
     public let disableWeb: Bool
     public let envFilePath: String?
     public let restartRequired: Bool
+    public let envOverrideWarning: String?
 }
 
 public struct CustomRelayConfigUpdateRequest: Encodable, Sendable {
@@ -61,6 +62,7 @@ public struct CustomRelaySettingsView: View {
     @State private var tokenPreview: String = ""
     @State private var envFilePath: String = "~/.multigravity/.env"
     @State private var restartRequired: Bool = false
+    @State private var envOverrideWarning: String? = nil
     @State private var syncToAppRelayURL: Bool = true
 
     @State private var pasteBuffer: String = ""
@@ -150,6 +152,18 @@ public struct CustomRelaySettingsView: View {
                     }
                 }
                 .padding(.vertical, 2)
+
+                if let warn = envOverrideWarning, !warn.isEmpty {
+                    HStack(alignment: .top, spacing: 8) {
+                        Image(systemName: "exclamationmark.shield.fill")
+                            .foregroundColor(.orange)
+                            .font(.system(size: 13))
+                            .padding(.top, 1)
+                        Text(warn)
+                            .font(.system(size: 12))
+                            .foregroundColor(.orange)
+                    }
+                }
 
                 if let banner = statusBanner {
                     HStack(spacing: 8) {
@@ -455,6 +469,7 @@ public struct CustomRelaySettingsView: View {
                 envFilePath = path
             }
             restartRequired = resp.restartRequired
+            envOverrideWarning = resp.envOverrideWarning
         } catch {
             statusBanner = (true, String(localized: "读取网关配置失败：\(error.localizedDescription)"))
         }
@@ -503,6 +518,7 @@ public struct CustomRelaySettingsView: View {
             tokenPreview = resp.tokenPreview ?? ""
             disableWeb = resp.disableWeb
             restartRequired = resp.restartRequired
+            envOverrideWarning = resp.envOverrideWarning
 
             if syncToAppRelayURL && resp.enabled && !resp.publicUrl.isEmpty {
                 settings.relayServerURL = resp.publicUrl

@@ -31,11 +31,22 @@ public struct CodexRelaySessionSummary: Identifiable, Codable, Hashable, Sendabl
         return "Codex"
     }
 
+    private static let isoFormatterWithFraction: ISO8601DateFormatter = {
+        let f = ISO8601DateFormatter()
+        f.formatOptions = [.withInternetDateTime, .withFractionalSeconds]
+        return f
+    }()
+
+    private static let isoFormatterStandard: ISO8601DateFormatter = {
+        let f = ISO8601DateFormatter()
+        f.formatOptions = [.withInternetDateTime]
+        return f
+    }()
+
     public var updatedDate: Date? {
-        guard let raw = updatedAt ?? createdAt else { return nil }
-        let isoFrac = ISO8601DateFormatter()
-        isoFrac.formatOptions = [.withInternetDateTime, .withFractionalSeconds]
-        return isoFrac.date(from: raw) ?? ISO8601DateFormatter().date(from: raw)
+        guard let raw = updatedAt ?? createdAt, !raw.isEmpty else { return nil }
+        return Self.isoFormatterWithFraction.date(from: raw)
+            ?? Self.isoFormatterStandard.date(from: raw)
     }
 
     public var relativeTimeString: String {

@@ -15,8 +15,10 @@ import (
 	"strings"
 	"sync"
 	"time"
+	"unicode/utf8"
 
 	"antigravity-mobile/internal/config"
+	"antigravity-mobile/internal/localtls"
 )
 
 const (
@@ -26,7 +28,11 @@ const (
 	codexRelayMaxMsgLimit         = 400
 	codexRelayDefaultHandoverMsgs = 16
 	codexRelayMaxHandoverChars    = 24000
-	codexRelayHeaderScanLimit     = 512 * 1024 // 512KB max header scan for fast list preview
+	codexRelayHeaderScanLimit     = 512 * 1024      // 512KB max header scan for fast list preview
+	codexRelayMaxLineBytes        = 4 * 1024 * 1024 // 4 MiB hard cap per JSONL line to prevent OOM on giant base64 blobs
+	codexHeaderCacheMaxEntries    = 2000
+	codexSessionPathCacheMaxEntry = 4000
+	codexContinueDedupTTL         = 60 * time.Second
 )
 
 // CodexRelaySessionSummary describes one discoverable local Codex conversation.
@@ -115,13 +121,83 @@ type codexHeaderCacheEntry struct {
 	createdAt  string
 	preview    string
 	isSubagent bool
+	accessSeq  uint64
+}
+
+type codexSessionPathCacheEntry struct {
+	path       string
+	isArchived bool
+	accessSeq  uint64
+}
+
+type codexInFlightEntry struct {
+	mu   sync.Mutex
+	refs int
 }
 
 var (
-	codexHeaderCacheMu sync.RWMutex
-	codexHeaderCache   = make(map[string]codexHeaderCacheEntry)
-	codexRelayLinksMu  sync.RWMutex
+	codexHeaderCacheMu  sync.Mutex
+	codexHeaderCache    = make(map[string]codexHeaderCacheEntry)
+	codexHeaderCacheSeq uint64
+
+	codexSessionPathCacheMu  sync.Mutex
+	codexSessionPathCache    = make(map[string]codexSessionPathCacheEntry)
+	codexSessionPathCacheSeq uint64
+
+	codexRelayLinksMu sync.RWMutex
+
+	codexInFlightMu sync.Mutex
+	codexInFlight   = make(map[string]*codexInFlightEntry)
+
+	codexFallbackClientOnce sync.Once
+	codexFallbackClient     *http.Client
 )
+
+func getCodexFallbackHTTPClient() *http.Client {
+	codexFallbackClientOnce.Do(func() {
+		codexFallbackClient = &http.Client{
+			Transport: localtls.NewLoopbackTransport(),
+			Timeout:   30 * time.Second,
+		}
+	})
+	return codexFallbackClient
+}
+
+// acquireCodexContinueLock locks the per-sessionId mutex.
+// When blocking is false (no idempotency key provided), returns (nil, false) immediately
+// if another continue call is already in flight for the same sessionId.
+func acquireCodexContinueLock(sessionID string, blocking bool) (func(), bool) {
+	codexInFlightMu.Lock()
+	entry, ok := codexInFlight[sessionID]
+	if !ok {
+		entry = &codexInFlightEntry{}
+		codexInFlight[sessionID] = entry
+	}
+	entry.refs++
+	codexInFlightMu.Unlock()
+
+	if blocking {
+		entry.mu.Lock()
+	} else if !entry.mu.TryLock() {
+		codexInFlightMu.Lock()
+		entry.refs--
+		if entry.refs == 0 && codexInFlight[sessionID] == entry {
+			delete(codexInFlight, sessionID)
+		}
+		codexInFlightMu.Unlock()
+		return nil, false
+	}
+
+	return func() {
+		entry.mu.Unlock()
+		codexInFlightMu.Lock()
+		entry.refs--
+		if entry.refs == 0 && codexInFlight[sessionID] == entry {
+			delete(codexInFlight, sessionID)
+		}
+		codexInFlightMu.Unlock()
+	}, true
+}
 
 func getCodexHomeDir() string {
 	if custom := strings.TrimSpace(os.Getenv("CODEX_HOME")); custom != "" {
@@ -157,6 +233,26 @@ func loadCodexRelayLinks() map[string]codexRelayLink {
 	return out
 }
 
+func writeCodexRelayLinksLocked(filePath string, store codexRelayLinksStore) error {
+	if err := os.MkdirAll(filepath.Dir(filePath), 0700); err != nil {
+		return err
+	}
+	buf, err := json.MarshalIndent(store, "", "  ")
+	if err != nil {
+		return err
+	}
+	tmpFile := fmt.Sprintf("%s.tmp.%d", filePath, time.Now().UnixNano())
+	if err := os.WriteFile(tmpFile, buf, 0600); err != nil {
+		return err
+	}
+	_ = os.Chmod(tmpFile, 0600)
+	if err := os.Rename(tmpFile, filePath); err != nil {
+		_ = os.Remove(tmpFile)
+		return err
+	}
+	return nil
+}
+
 func saveCodexRelayLink(sessionID, cascadeID, title, cwd string) error {
 	sessionID = strings.TrimSpace(sessionID)
 	cascadeID = strings.TrimSpace(cascadeID)
@@ -168,10 +264,6 @@ func saveCodexRelayLink(sessionID, cascadeID, title, cwd string) error {
 	defer codexRelayLinksMu.Unlock()
 
 	filePath := getCodexRelayLinksFilePath()
-	if err := os.MkdirAll(filepath.Dir(filePath), 0755); err != nil {
-		return err
-	}
-
 	store := codexRelayLinksStore{
 		Version: 1,
 		Links:   make(map[string]codexRelayLink),
@@ -207,19 +299,127 @@ func saveCodexRelayLink(sessionID, cascadeID, title, cwd string) error {
 	store.Links[sessionID] = entry
 	store.UpdatedAt = now
 
-	buf, err := json.MarshalIndent(store, "", "  ")
+	return writeCodexRelayLinksLocked(filePath, store)
+}
+
+// PruneDeletedCascadesFromCodexRelayLinks removes stale relayed cascade IDs from
+// codex_relay_links.json when an Antigravity cascade is deleted.
+// Returns (changed, err).
+func PruneDeletedCascadesFromCodexRelayLinks(ids []string) (bool, error) {
+	if len(ids) == 0 {
+		return false, nil
+	}
+	deleteSet := make(map[string]bool, len(ids)*2)
+	for _, raw := range ids {
+		id := strings.TrimSpace(raw)
+		if id == "" {
+			continue
+		}
+		deleteSet[id] = true
+		if root := strings.TrimSpace(ResolveVisibleRootCascadeID(id)); root != "" {
+			deleteSet[root] = true
+		}
+	}
+	if len(deleteSet) == 0 {
+		return false, nil
+	}
+
+	codexRelayLinksMu.Lock()
+	defer codexRelayLinksMu.Unlock()
+
+	filePath := getCodexRelayLinksFilePath()
+	data, err := os.ReadFile(filePath)
 	if err != nil {
-		return err
+		if os.IsNotExist(err) {
+			return false, nil
+		}
+		return false, err
 	}
-	tmpFile := fmt.Sprintf("%s.tmp.%d", filePath, time.Now().UnixNano())
-	if err := os.WriteFile(tmpFile, buf, 0644); err != nil {
-		return err
+	var store codexRelayLinksStore
+	if err := json.Unmarshal(data, &store); err != nil || store.Links == nil {
+		return false, nil
 	}
-	if err := os.Rename(tmpFile, filePath); err != nil {
-		_ = os.Remove(tmpFile)
-		return err
+
+	matchesDeleted := func(cid string) bool {
+		if cid == "" {
+			return false
+		}
+		if deleteSet[cid] {
+			return true
+		}
+		if root := strings.TrimSpace(ResolveVisibleRootCascadeID(cid)); root != "" && deleteSet[root] {
+			return true
+		}
+		return false
 	}
-	return nil
+
+	changed := false
+	for sessID, link := range store.Links {
+		kept := make([]string, 0, len(link.CascadeIDs))
+		for _, cid := range link.CascadeIDs {
+			if matchesDeleted(cid) {
+				changed = true
+				continue
+			}
+			kept = append(kept, cid)
+		}
+		primaryDeleted := matchesDeleted(link.CascadeID)
+		if primaryDeleted {
+			changed = true
+		}
+		if len(kept) == 0 && (primaryDeleted || link.CascadeID == "") {
+			delete(store.Links, sessID)
+			continue
+		}
+		if primaryDeleted {
+			link.CascadeID = kept[len(kept)-1]
+		}
+		link.CascadeIDs = kept
+		store.Links[sessID] = link
+	}
+
+	if !changed {
+		return false, nil
+	}
+	if store.Version == 0 {
+		store.Version = 1
+	}
+	store.UpdatedAt = time.Now().UTC().Format(time.RFC3339)
+	if err := writeCodexRelayLinksLocked(filePath, store); err != nil {
+		return false, err
+	}
+	return true, nil
+}
+
+// PruneDeletedCascadesFromCodexRelayLinks cleans up deleted cascade IDs from codex_relay_links.json.
+func (p *Proxy) PruneDeletedCascadesFromCodexRelayLinks(ids []string) (bool, error) {
+	return PruneDeletedCascadesFromCodexRelayLinks(ids)
+}
+
+// readBoundedJSONLLine reads a single newline-terminated line from r, capping retained memory at maxBytes.
+// If a line exceeds maxBytes, the remainder of that line is drained without retaining it and tooLong=true is returned.
+func readBoundedJSONLLine(r *bufio.Reader, maxBytes int) ([]byte, bool, error) {
+	var buf []byte
+	tooLong := false
+
+	for {
+		frag, err := r.ReadSlice('\n')
+		if !tooLong {
+			if len(buf)+len(frag) > maxBytes {
+				tooLong = true
+				buf = nil
+			} else if len(frag) > 0 {
+				buf = append(buf, frag...)
+			}
+		}
+		if err == bufio.ErrBufferFull {
+			continue
+		}
+		if tooLong {
+			return nil, true, err
+		}
+		return buf, false, err
+	}
 }
 
 type codexIndexEntry struct {
@@ -231,6 +431,10 @@ type codexIndexEntry struct {
 func loadCodexSessionIndex(codexDir string) map[string]codexIndexEntry {
 	result := make(map[string]codexIndexEntry)
 	indexPath := filepath.Join(codexDir, "session_index.jsonl")
+	fi, err := os.Lstat(indexPath)
+	if err != nil || fi.Mode()&os.ModeSymlink != 0 || !fi.Mode().IsRegular() {
+		return result
+	}
 	f, err := os.Open(indexPath)
 	if err != nil {
 		return result
@@ -239,8 +443,8 @@ func loadCodexSessionIndex(codexDir string) map[string]codexIndexEntry {
 
 	reader := bufio.NewReaderSize(f, 64*1024)
 	for {
-		line, err := reader.ReadBytes('\n')
-		if len(line) > 0 {
+		line, tooLong, readErr := readBoundedJSONLLine(reader, codexRelayMaxLineBytes)
+		if !tooLong && len(line) > 0 {
 			trimmed := bytes.TrimSpace(line)
 			if len(trimmed) > 0 {
 				var entry codexIndexEntry
@@ -249,7 +453,7 @@ func loadCodexSessionIndex(codexDir string) map[string]codexIndexEntry {
 				}
 			}
 		}
-		if err != nil {
+		if readErr != nil {
 			break
 		}
 	}
@@ -337,13 +541,40 @@ func extractCodexMessageText(contentRaw json.RawMessage) string {
 	return ""
 }
 
+func evictOldestCodexHeaderCacheLocked() {
+	if len(codexHeaderCache) < codexHeaderCacheMaxEntries {
+		return
+	}
+	type item struct {
+		key string
+		seq uint64
+	}
+	items := make([]item, 0, len(codexHeaderCache))
+	for k, v := range codexHeaderCache {
+		items = append(items, item{key: k, seq: v.accessSeq})
+	}
+	sort.Slice(items, func(i, j int) bool {
+		return items[i].seq < items[j].seq
+	})
+	evictCount := len(items) / 10
+	if evictCount < 1 {
+		evictCount = 1
+	}
+	for i := 0; i < evictCount; i++ {
+		delete(codexHeaderCache, items[i].key)
+	}
+}
+
 func parseCodexSessionHeader(filePath string, fi os.FileInfo) codexHeaderCacheEntry {
-	codexHeaderCacheMu.RLock()
+	codexHeaderCacheMu.Lock()
 	if cached, ok := codexHeaderCache[filePath]; ok && cached.mtime.Equal(fi.ModTime()) && cached.size == fi.Size() {
-		codexHeaderCacheMu.RUnlock()
+		codexHeaderCacheSeq++
+		cached.accessSeq = codexHeaderCacheSeq
+		codexHeaderCache[filePath] = cached
+		codexHeaderCacheMu.Unlock()
 		return cached
 	}
-	codexHeaderCacheMu.RUnlock()
+	codexHeaderCacheMu.Unlock()
 
 	entry := codexHeaderCacheEntry{
 		mtime: fi.ModTime(),
@@ -361,65 +592,69 @@ func parseCodexSessionHeader(filePath string, fi os.FileInfo) codexHeaderCacheEn
 	gotMeta := false
 
 	for bytesRead < codexRelayHeaderScanLimit {
-		line, readErr := reader.ReadBytes('\n')
-		bytesRead += int64(len(line))
-		trimmed := bytes.TrimSpace(line)
-		if len(trimmed) > 0 {
-			var envelope struct {
-				Timestamp string          `json:"timestamp"`
-				Type      string          `json:"type"`
-				Payload   json.RawMessage `json:"payload"`
-			}
-			if json.Unmarshal(trimmed, &envelope) == nil {
-				switch envelope.Type {
-				case "session_meta":
-					if !gotMeta {
-						gotMeta = true
-						var meta struct {
-							ID         string          `json:"id"`
-							SessionID  string          `json:"session_id"`
-							CWD        string          `json:"cwd"`
-							Timestamp  string          `json:"timestamp"`
-							Originator string          `json:"originator"`
-							Source     json.RawMessage `json:"source"`
-						}
-						if json.Unmarshal(envelope.Payload, &meta) == nil {
-							entry.sessionID = strings.TrimSpace(meta.ID)
-							if entry.sessionID == "" {
-								entry.sessionID = strings.TrimSpace(meta.SessionID)
+		line, tooLong, readErr := readBoundedJSONLLine(reader, codexRelayMaxLineBytes)
+		if tooLong {
+			bytesRead += codexRelayMaxLineBytes
+		} else {
+			bytesRead += int64(len(line))
+			trimmed := bytes.TrimSpace(line)
+			if len(trimmed) > 0 {
+				var envelope struct {
+					Timestamp string          `json:"timestamp"`
+					Type      string          `json:"type"`
+					Payload   json.RawMessage `json:"payload"`
+				}
+				if json.Unmarshal(trimmed, &envelope) == nil {
+					switch envelope.Type {
+					case "session_meta":
+						if !gotMeta {
+							gotMeta = true
+							var meta struct {
+								ID         string          `json:"id"`
+								SessionID  string          `json:"session_id"`
+								CWD        string          `json:"cwd"`
+								Timestamp  string          `json:"timestamp"`
+								Originator string          `json:"originator"`
+								Source     json.RawMessage `json:"source"`
 							}
-							entry.cwd = strings.TrimSpace(meta.CWD)
-							entry.originator = strings.TrimSpace(meta.Originator)
-							entry.createdAt = strings.TrimSpace(meta.Timestamp)
-							if entry.createdAt == "" {
-								entry.createdAt = strings.TrimSpace(envelope.Timestamp)
-							}
-							var srcStr string
-							if json.Unmarshal(meta.Source, &srcStr) == nil {
-								entry.source = strings.TrimSpace(srcStr)
-							} else {
-								var srcObj map[string]interface{}
-								if json.Unmarshal(meta.Source, &srcObj) == nil {
-									if _, hasSub := srcObj["subagent"]; hasSub {
-										entry.isSubagent = true
-										entry.source = "subagent"
+							if json.Unmarshal(envelope.Payload, &meta) == nil {
+								entry.sessionID = strings.TrimSpace(meta.ID)
+								if entry.sessionID == "" {
+									entry.sessionID = strings.TrimSpace(meta.SessionID)
+								}
+								entry.cwd = strings.TrimSpace(meta.CWD)
+								entry.originator = strings.TrimSpace(meta.Originator)
+								entry.createdAt = strings.TrimSpace(meta.Timestamp)
+								if entry.createdAt == "" {
+									entry.createdAt = strings.TrimSpace(envelope.Timestamp)
+								}
+								var srcStr string
+								if json.Unmarshal(meta.Source, &srcStr) == nil {
+									entry.source = strings.TrimSpace(srcStr)
+								} else {
+									var srcObj map[string]interface{}
+									if json.Unmarshal(meta.Source, &srcObj) == nil {
+										if _, hasSub := srcObj["subagent"]; hasSub {
+											entry.isSubagent = true
+											entry.source = "subagent"
+										}
 									}
 								}
 							}
 						}
-					}
 
-				case "response_item":
-					if entry.preview == "" {
-						var item struct {
-							Type    string          `json:"type"`
-							Role    string          `json:"role"`
-							Content json.RawMessage `json:"content"`
-						}
-						if json.Unmarshal(envelope.Payload, &item) == nil && item.Type == "message" && item.Role == "user" {
-							txt := cleanCodexUserText(extractCodexMessageText(item.Content))
-							if !isCodexBoilerplateUserText(txt) {
-								entry.preview = codexTruncateRunes(singleLineText(txt), 120)
+					case "response_item":
+						if entry.preview == "" {
+							var item struct {
+								Type    string          `json:"type"`
+								Role    string          `json:"role"`
+								Content json.RawMessage `json:"content"`
+							}
+							if json.Unmarshal(envelope.Payload, &item) == nil && item.Type == "message" && item.Role == "user" {
+								txt := cleanCodexUserText(extractCodexMessageText(item.Content))
+								if !isCodexBoilerplateUserText(txt) {
+									entry.preview = codexTruncateRunes(singleLineText(txt), 120)
+								}
 							}
 						}
 					}
@@ -435,9 +670,11 @@ func parseCodexSessionHeader(filePath string, fi os.FileInfo) codexHeaderCacheEn
 	}
 
 	codexHeaderCacheMu.Lock()
-	if len(codexHeaderCache) > 2000 {
-		codexHeaderCache = make(map[string]codexHeaderCacheEntry)
+	if _, exists := codexHeaderCache[filePath]; !exists && len(codexHeaderCache) >= codexHeaderCacheMaxEntries {
+		evictOldestCodexHeaderCacheLocked()
 	}
+	codexHeaderCacheSeq++
+	entry.accessSeq = codexHeaderCacheSeq
 	codexHeaderCache[filePath] = entry
 	codexHeaderCacheMu.Unlock()
 
@@ -456,10 +693,13 @@ func singleLineText(s string) string {
 }
 
 func codexTruncateRunes(s string, maxRunes int) string {
-	runes := []rune(s)
-	if len(runes) <= maxRunes {
+	if maxRunes <= 0 {
+		return ""
+	}
+	if utf8.RuneCountInString(s) <= maxRunes {
 		return s
 	}
+	runes := []rune(s)
 	return string(runes[:maxRunes]) + "..."
 }
 
@@ -474,8 +714,25 @@ func discoverCodexSessionFiles(codexDir string, includeArchived bool) []struct {
 		isArchived bool
 	}
 	scanDir := func(root string, archived bool) {
+		rootInfo, err := os.Lstat(root)
+		if err != nil || rootInfo.Mode()&os.ModeSymlink != 0 || !rootInfo.IsDir() {
+			return
+		}
 		_ = filepath.Walk(root, func(path string, info os.FileInfo, err error) error {
-			if err != nil || info == nil || info.IsDir() {
+			if err != nil || info == nil {
+				return nil
+			}
+			// Skip symlinks (both files and symlinked dirs) and non-regular files.
+			if info.Mode()&os.ModeSymlink != 0 {
+				if info.IsDir() {
+					return filepath.SkipDir
+				}
+				return nil
+			}
+			if info.IsDir() {
+				return nil
+			}
+			if !info.Mode().IsRegular() {
 				return nil
 			}
 			if !strings.HasSuffix(strings.ToLower(info.Name()), ".jsonl") {
@@ -494,6 +751,156 @@ func discoverCodexSessionFiles(codexDir string, includeArchived bool) []struct {
 		scanDir(filepath.Join(codexDir, "archived_sessions"), true)
 	}
 	return files
+}
+
+func codexSessionPathCacheKey(codexDir, sessionID string) string {
+	return filepath.Clean(codexDir) + "\x00" + sessionID
+}
+
+func putCodexSessionPathCache(codexDir, sessionID, filePath string, isArchived bool) {
+	if codexDir == "" || sessionID == "" || filePath == "" {
+		return
+	}
+	key := codexSessionPathCacheKey(codexDir, sessionID)
+	codexSessionPathCacheMu.Lock()
+	defer codexSessionPathCacheMu.Unlock()
+	if _, exists := codexSessionPathCache[key]; !exists && len(codexSessionPathCache) >= codexSessionPathCacheMaxEntry {
+		type kv struct {
+			k   string
+			seq uint64
+		}
+		all := make([]kv, 0, len(codexSessionPathCache))
+		for k, v := range codexSessionPathCache {
+			all = append(all, kv{k: k, seq: v.accessSeq})
+		}
+		sort.Slice(all, func(i, j int) bool { return all[i].seq < all[j].seq })
+		evict := len(all) / 10
+		if evict < 1 {
+			evict = 1
+		}
+		for i := 0; i < evict; i++ {
+			delete(codexSessionPathCache, all[i].k)
+		}
+	}
+	codexSessionPathCacheSeq++
+	codexSessionPathCache[key] = codexSessionPathCacheEntry{
+		path:       filePath,
+		isArchived: isArchived,
+		accessSeq:  codexSessionPathCacheSeq,
+	}
+}
+
+func getCodexSessionPathCache(codexDir, sessionID string) (codexSessionPathCacheEntry, bool) {
+	key := codexSessionPathCacheKey(codexDir, sessionID)
+	codexSessionPathCacheMu.Lock()
+	defer codexSessionPathCacheMu.Unlock()
+	entry, ok := codexSessionPathCache[key]
+	if ok {
+		codexSessionPathCacheSeq++
+		entry.accessSeq = codexSessionPathCacheSeq
+		codexSessionPathCache[key] = entry
+	}
+	return entry, ok
+}
+
+func deleteCodexSessionPathCache(codexDir, sessionID string) {
+	key := codexSessionPathCacheKey(codexDir, sessionID)
+	codexSessionPathCacheMu.Lock()
+	delete(codexSessionPathCache, key)
+	codexSessionPathCacheMu.Unlock()
+}
+
+func buildCodexSessionSummary(
+	hdr codexHeaderCacheEntry,
+	fi os.FileInfo,
+	isArchived bool,
+	indexMap map[string]codexIndexEntry,
+	linksMap map[string]codexRelayLink,
+) (CodexRelaySessionSummary, time.Time, bool) {
+	if hdr.isSubagent || hdr.sessionID == "" {
+		return CodexRelaySessionSummary{}, time.Time{}, false
+	}
+	idxEntry, hasIdx := indexMap[hdr.sessionID]
+	if hasIdx && strings.EqualFold(strings.TrimSpace(idxEntry.ThreadName), "Guardian review") {
+		return CodexRelaySessionSummary{}, time.Time{}, false
+	}
+
+	title := ""
+	if hasIdx && strings.TrimSpace(idxEntry.ThreadName) != "" {
+		title = strings.TrimSpace(idxEntry.ThreadName)
+	} else if hdr.preview != "" {
+		title = codexTruncateRunes(hdr.preview, 44)
+	} else {
+		title = "Codex " + shortCascadeID(hdr.sessionID)
+	}
+
+	updatedTime := fi.ModTime().UTC()
+	updatedAt := updatedTime.Format(time.RFC3339)
+	if hasIdx && idxEntry.UpdatedAt != "" {
+		if parsed, err := parseTime(idxEntry.UpdatedAt); err == nil && parsed.After(updatedTime) {
+			updatedTime = parsed.UTC()
+			updatedAt = updatedTime.Format(time.RFC3339)
+		}
+	}
+
+	wsName := ""
+	if hdr.cwd != "" {
+		wsName = filepath.Base(filepath.Clean(hdr.cwd))
+	}
+
+	summary := CodexRelaySessionSummary{
+		ID:            hdr.sessionID,
+		Title:         title,
+		Preview:       hdr.preview,
+		CWD:           hdr.cwd,
+		WorkspaceName: wsName,
+		Source:        hdr.source,
+		Originator:    hdr.originator,
+		CreatedAt:     hdr.createdAt,
+		UpdatedAt:     updatedAt,
+		FileSize:      fi.Size(),
+		IsArchived:    isArchived,
+	}
+	if link, ok := linksMap[hdr.sessionID]; ok {
+		summary.RelayedCascadeID = link.CascadeID
+		summary.RelayedAt = link.RelayedAt
+		summary.RelayedIDs = link.CascadeIDs
+	}
+	return summary, updatedTime, true
+}
+
+func resolveCodexSessionByID(codexDir, sessionID string) (CodexRelaySessionSummary, string, bool) {
+	if codexDir == "" || sessionID == "" {
+		return CodexRelaySessionSummary{}, "", false
+	}
+	// Fast path: use cached sessionID -> filePath to avoid rescanning the entire directory tree.
+	if cached, ok := getCodexSessionPathCache(codexDir, sessionID); ok && cached.path != "" {
+		if fi, err := os.Lstat(cached.path); err == nil && fi.Mode()&os.ModeSymlink == 0 && fi.Mode().IsRegular() {
+			hdr := parseCodexSessionHeader(cached.path, fi)
+			if hdr.sessionID == sessionID && !hdr.isSubagent {
+				indexMap := loadCodexSessionIndex(codexDir)
+				linksMap := loadCodexRelayLinks()
+				if summary, _, ok := buildCodexSessionSummary(hdr, fi, cached.isArchived, indexMap, linksMap); ok {
+					return summary, cached.path, true
+				}
+				return CodexRelaySessionSummary{}, "", false
+			}
+		}
+		deleteCodexSessionPathCache(codexDir, sessionID)
+	}
+
+	// Fallback: full scan on cache miss (also refreshes codexSessionPathCache).
+	listResp, pathByID := listCodexRelaySessions(codexDir, 0, true)
+	filePath, ok := pathByID[sessionID]
+	if !ok || filePath == "" {
+		return CodexRelaySessionSummary{}, "", false
+	}
+	for _, s := range listResp.Sessions {
+		if s.ID == sessionID {
+			return s, filePath, true
+		}
+	}
+	return CodexRelaySessionSummary{}, "", false
 }
 
 func listCodexRelaySessions(codexDir string, limit int, includeArchived bool) (CodexRelaySessionsResponse, map[string]string) {
@@ -539,56 +946,10 @@ func listCodexRelaySessions(codexDir string, limit int, includeArchived bool) (C
 
 	for _, f := range rawFiles {
 		hdr := parseCodexSessionHeader(f.path, f.info)
-		if hdr.isSubagent || hdr.sessionID == "" {
+		summary, updatedTime, ok := buildCodexSessionSummary(hdr, f.info, f.isArchived, indexMap, linksMap)
+		if !ok {
 			continue
 		}
-		idxEntry, hasIdx := indexMap[hdr.sessionID]
-		if hasIdx && strings.EqualFold(strings.TrimSpace(idxEntry.ThreadName), "Guardian review") {
-			continue
-		}
-
-		title := ""
-		if hasIdx && strings.TrimSpace(idxEntry.ThreadName) != "" {
-			title = strings.TrimSpace(idxEntry.ThreadName)
-		} else if hdr.preview != "" {
-			title = codexTruncateRunes(hdr.preview, 44)
-		} else {
-			title = "Codex " + shortCascadeID(hdr.sessionID)
-		}
-
-		updatedTime := f.info.ModTime().UTC()
-		updatedAt := updatedTime.Format(time.RFC3339)
-		if hasIdx && idxEntry.UpdatedAt != "" {
-			if parsed, err := parseTime(idxEntry.UpdatedAt); err == nil && parsed.After(updatedTime) {
-				updatedTime = parsed.UTC()
-				updatedAt = updatedTime.Format(time.RFC3339)
-			}
-		}
-
-		wsName := ""
-		if hdr.cwd != "" {
-			wsName = filepath.Base(filepath.Clean(hdr.cwd))
-		}
-
-		summary := CodexRelaySessionSummary{
-			ID:            hdr.sessionID,
-			Title:         title,
-			Preview:       hdr.preview,
-			CWD:           hdr.cwd,
-			WorkspaceName: wsName,
-			Source:        hdr.source,
-			Originator:    hdr.originator,
-			CreatedAt:     hdr.createdAt,
-			UpdatedAt:     updatedAt,
-			FileSize:      f.info.Size(),
-			IsArchived:    f.isArchived,
-		}
-		if link, ok := linksMap[hdr.sessionID]; ok {
-			summary.RelayedCascadeID = link.CascadeID
-			summary.RelayedAt = link.RelayedAt
-			summary.RelayedIDs = link.CascadeIDs
-		}
-
 		if existing, exists := bySessionID[hdr.sessionID]; !exists || updatedTime.After(existing.sortTS) {
 			bySessionID[hdr.sessionID] = struct {
 				summary CodexRelaySessionSummary
@@ -611,6 +972,7 @@ func listCodexRelaySessions(codexDir string, limit int, includeArchived bool) (C
 	for _, v := range bySessionID {
 		items = append(items, sortableItem{summary: v.summary, sortTS: v.sortTS, path: v.path})
 		pathByID[v.summary.ID] = v.path
+		putCodexSessionPathCache(codexDir, v.summary.ID, v.path, v.summary.IsArchived)
 	}
 
 	sort.Slice(items, func(i, j int) bool {
@@ -632,6 +994,14 @@ func listCodexRelaySessions(codexDir string, limit int, includeArchived bool) (C
 }
 
 func readCodexSessionMessages(filePath string) ([]CodexRelayMessage, error) {
+	fi, err := os.Lstat(filePath)
+	if err != nil {
+		return nil, err
+	}
+	if fi.Mode()&os.ModeSymlink != 0 || !fi.Mode().IsRegular() {
+		return nil, fmt.Errorf("refusing to read non-regular or symlinked session file")
+	}
+
 	f, err := os.Open(filePath)
 	if err != nil {
 		return nil, err
@@ -643,49 +1013,54 @@ func readCodexSessionMessages(filePath string) ([]CodexRelayMessage, error) {
 	msgIdx := 0
 
 	for {
-		line, readErr := reader.ReadBytes('\n')
-		trimmed := bytes.TrimSpace(line)
-		if len(trimmed) > 0 {
-			// Fast byte pre-filter to skip giant tool outputs / token_count lines without JSON parsing.
-			if bytes.Contains(trimmed, []byte(`"response_item"`)) && bytes.Contains(trimmed, []byte(`"message"`)) {
-				var envelope struct {
-					Timestamp string `json:"timestamp"`
-					Type      string `json:"type"`
-					Payload   struct {
-						Type    string          `json:"type"`
-						ID      string          `json:"id"`
-						Role    string          `json:"role"`
-						Content json.RawMessage `json:"content"`
-					} `json:"payload"`
-				}
-				if json.Unmarshal(trimmed, &envelope) == nil &&
-					envelope.Type == "response_item" &&
-					envelope.Payload.Type == "message" &&
-					(envelope.Payload.Role == "user" || envelope.Payload.Role == "assistant") {
-					txt := extractCodexMessageText(envelope.Payload.Content)
-					if envelope.Payload.Role == "user" {
-						txt = cleanCodexUserText(txt)
-						if isCodexBoilerplateUserText(txt) {
-							if readErr != nil {
-								break
-							}
-							continue
-						}
-					} else {
-						txt = strings.TrimSpace(txt)
+		line, tooLong, readErr := readBoundedJSONLLine(reader, codexRelayMaxLineBytes)
+		if !tooLong {
+			trimmed := bytes.TrimSpace(line)
+			if len(trimmed) > 0 {
+				// Fast byte pre-filter to skip giant tool outputs / token_count lines without JSON parsing.
+				if bytes.Contains(trimmed, []byte(`"response_item"`)) && bytes.Contains(trimmed, []byte(`"message"`)) {
+					var envelope struct {
+						Timestamp string `json:"timestamp"`
+						Type      string `json:"type"`
+						Payload   struct {
+							Type    string          `json:"type"`
+							ID      string          `json:"id"`
+							Role    string          `json:"role"`
+							Content json.RawMessage `json:"content"`
+						} `json:"payload"`
 					}
-					if txt != "" {
-						id := strings.TrimSpace(envelope.Payload.ID)
-						if id == "" {
-							id = fmt.Sprintf("msg_%d", msgIdx)
+					if json.Unmarshal(trimmed, &envelope) == nil &&
+						envelope.Type == "response_item" &&
+						envelope.Payload.Type == "message" &&
+						(envelope.Payload.Role == "user" || envelope.Payload.Role == "assistant") {
+						txt := extractCodexMessageText(envelope.Payload.Content)
+						if envelope.Payload.Role == "user" {
+							txt = cleanCodexUserText(txt)
+							if isCodexBoilerplateUserText(txt) {
+								if readErr != nil {
+									if readErr == io.EOF {
+										break
+									}
+									return messages, readErr
+								}
+								continue
+							}
+						} else {
+							txt = strings.TrimSpace(txt)
 						}
-						msgIdx++
-						messages = append(messages, CodexRelayMessage{
-							ID:        id,
-							Role:      envelope.Payload.Role,
-							Text:      txt,
-							Timestamp: envelope.Timestamp,
-						})
+						if txt != "" {
+							id := strings.TrimSpace(envelope.Payload.ID)
+							if id == "" {
+								id = fmt.Sprintf("msg_%d", msgIdx)
+							}
+							msgIdx++
+							messages = append(messages, CodexRelayMessage{
+								ID:        id,
+								Role:      envelope.Payload.Role,
+								Text:      txt,
+								Timestamp: envelope.Timestamp,
+							})
+						}
 					}
 				}
 			}
@@ -700,6 +1075,18 @@ func readCodexSessionMessages(filePath string) ([]CodexRelayMessage, error) {
 	return messages, nil
 }
 
+func sanitizeHandoverMarkerAttr(raw string) string {
+	s := strings.TrimSpace(raw)
+	s = strings.ReplaceAll(s, "-->", "")
+	s = strings.Map(func(r rune) rune {
+		if r <= 0x20 || r == 0x7f || r == '<' || r == '>' {
+			return -1
+		}
+		return r
+	}, s)
+	return s
+}
+
 func buildCodexRelayHandoverPrompt(session CodexRelaySessionSummary, filePath string, messages []CodexRelayMessage, userPrompt string, maxMsgs int) string {
 	if maxMsgs <= 0 {
 		maxMsgs = codexRelayDefaultHandoverMsgs
@@ -709,7 +1096,12 @@ func buildCodexRelayHandoverPrompt(session CodexRelaySessionSummary, filePath st
 	}
 
 	var b strings.Builder
-	b.WriteString("<!-- CODEX_RELAY_HANDOVER -->\n")
+	markerSession := sanitizeHandoverMarkerAttr(session.ID)
+	if markerSession != "" {
+		b.WriteString(fmt.Sprintf("<!-- CODEX_RELAY_HANDOVER turns=%d session=%s -->\n", len(messages), markerSession))
+	} else {
+		b.WriteString(fmt.Sprintf("<!-- CODEX_RELAY_HANDOVER turns=%d -->\n", len(messages)))
+	}
 	b.WriteString("以下内容来自本机 Codex 历史对话接力（Codex Relay），请先承接这段上下文并在此基础上继续本地工作：\n\n")
 	b.WriteString(fmt.Sprintf("- **原对话标题**: %s\n", session.Title))
 	b.WriteString(fmt.Sprintf("- **Codex Session ID**: `%s`\n", session.ID))
@@ -723,39 +1115,83 @@ func buildCodexRelayHandoverPrompt(session CodexRelaySessionSummary, filePath st
 
 	if len(messages) > 0 {
 		b.WriteString("### Codex 历史对话摘录\n\n")
-		selected := messages
-		omitted := 0
-		if len(messages) > maxMsgs {
-			// Always preserve the very first user goal + the most recent (maxMsgs - 1) turns.
-			tailCount := maxMsgs - 1
-			selected = make([]CodexRelayMessage, 0, maxMsgs)
-			selected = append(selected, messages[0])
-			selected = append(selected, messages[len(messages)-tailCount:]...)
-			omitted = len(messages) - len(selected)
+
+		type formattedTurn struct {
+			roleLabel string
+			text      string
+		}
+		roleLabelFor := func(role string) string {
+			if role == "assistant" {
+				return "Codex"
+			}
+			return "User"
 		}
 
 		budget := codexRelayMaxHandoverChars
-		for i, m := range selected {
-			if i == 1 && omitted > 0 {
-				b.WriteString(fmt.Sprintf("*(... 中间省略 %d 条历史消息，完整内容见上方 JSONL 路径 ...)*\n\n", omitted))
-			}
-			roleLabel := "User"
-			if m.Role == "assistant" {
-				roleLabel = "Codex"
-			}
-			perMsgMax := 3200
-			if i == len(selected)-1 || i == len(selected)-2 {
-				perMsgMax = 6000
-			}
-			text := codexTruncateRunes(strings.TrimSpace(m.Text), perMsgMax)
-			if len(text) > budget {
-				if budget <= 200 {
+		firstMax := 3200
+		if len(messages) == 1 {
+			firstMax = 6000
+		}
+		if firstMax > budget {
+			firstMax = budget
+		}
+		firstText := codexTruncateRunes(strings.TrimSpace(messages[0].Text), firstMax)
+		firstTurn := formattedTurn{
+			roleLabel: roleLabelFor(messages[0].Role),
+			text:      firstText,
+		}
+		remaining := budget - utf8.RuneCountInString(firstText)
+		if remaining < 0 {
+			remaining = 0
+		}
+
+		// Collect newest-to-oldest tail turns within remaining rune budget so the most recent turns
+		// are never dropped when a long session exceeds the handover budget.
+		var revTail []formattedTurn
+		if len(messages) > 1 && maxMsgs > 1 && remaining > 0 {
+			maxTail := maxMsgs - 1
+			for i := len(messages) - 1; i >= 1 && len(revTail) < maxTail; i-- {
+				perMsgMax := 3200
+				if i == len(messages)-1 || i == len(messages)-2 {
+					perMsgMax = 6000
+				}
+				text := codexTruncateRunes(strings.TrimSpace(messages[i].Text), perMsgMax)
+				rCount := utf8.RuneCountInString(text)
+				if rCount > remaining {
+					if remaining <= 200 {
+						break
+					}
+					text = codexTruncateRunes(text, remaining)
+					rCount = utf8.RuneCountInString(text)
+					revTail = append(revTail, formattedTurn{
+						roleLabel: roleLabelFor(messages[i].Role),
+						text:      text,
+					})
+					remaining = 0
 					break
 				}
-				text = codexTruncateRunes(text, budget)
+				remaining -= rCount
+				revTail = append(revTail, formattedTurn{
+					roleLabel: roleLabelFor(messages[i].Role),
+					text:      text,
+				})
 			}
-			budget -= len(text)
-			b.WriteString(fmt.Sprintf("**[%s]**\n%s\n\n", roleLabel, text))
+		}
+
+		// Reverse tail turns back into chronological order.
+		for l, r := 0, len(revTail)-1; l < r; l, r = l+1, r-1 {
+			revTail[l], revTail[r] = revTail[r], revTail[l]
+		}
+
+		includedCount := 1 + len(revTail)
+		omitted := len(messages) - includedCount
+
+		b.WriteString(fmt.Sprintf("**[%s]**\n%s\n\n", firstTurn.roleLabel, firstTurn.text))
+		if omitted > 0 {
+			b.WriteString(fmt.Sprintf("*(... 中间省略 %d 条历史消息，完整内容见上方 JSONL 路径 ...)*\n\n", omitted))
+		}
+		for _, turn := range revTail {
+			b.WriteString(fmt.Sprintf("**[%s]**\n%s\n\n", turn.roleLabel, turn.text))
 		}
 	}
 
@@ -810,19 +1246,10 @@ func (p *Proxy) HandleCodexRelaySessionDetail(w http.ResponseWriter, r *http.Req
 		}
 	}
 
-	listResp, pathByID := listCodexRelaySessions(getCodexHomeDir(), 0, true)
-	filePath, ok := pathByID[sessionID]
+	targetSummary, filePath, ok := resolveCodexSessionByID(getCodexHomeDir(), sessionID)
 	if !ok || filePath == "" {
 		writeJSONError(w, "codex session not found", http.StatusNotFound)
 		return
-	}
-
-	var targetSummary CodexRelaySessionSummary
-	for _, s := range listResp.Sessions {
-		if s.ID == sessionID {
-			targetSummary = s
-			break
-		}
 	}
 
 	allMessages, err := readCodexSessionMessages(filePath)
@@ -850,6 +1277,30 @@ func (p *Proxy) HandleCodexRelaySessionDetail(w http.ResponseWriter, r *http.Req
 	})
 }
 
+func (p *Proxy) validateCodexWorkspaceDirWithDiscovery(rawWS string) (string, error) {
+	resolvedWS, wsErr := validateWorkspaceDir(rawWS, true)
+	if wsErr != nil && !hasExplicitAllowedWorkspaceRoots() {
+		// Cold-start fallback: refresh discovered projects so registered workspaces outside $HOME
+		// are recognized even before GET /gateway/projects.
+		if projects, err := p.GetProjects(); err == nil && len(projects) > 0 {
+			paths := make([]string, 0, len(projects))
+			for _, prj := range projects {
+				if isRemoteURI(prj.URI) {
+					continue
+				}
+				if prj.Path != "" {
+					paths = append(paths, prj.Path)
+				} else if prj.URI != "" {
+					paths = append(paths, prj.URI)
+				}
+			}
+			syncDiscoveredWorkspaceRoots(paths)
+		}
+		resolvedWS, wsErr = validateWorkspaceDir(rawWS, true)
+	}
+	return resolvedWS, wsErr
+}
+
 // HandleCodexRelayContinue handles POST /gateway/codex-relay/continue.
 // Reads the selected local Codex session, packages a clean handover prompt + user's follow-up,
 // creates a real Antigravity cascade in the matching workspace, and records the relay link.
@@ -870,17 +1321,49 @@ func (p *Proxy) HandleCodexRelayContinue(w http.ResponseWriter, r *http.Request)
 		return
 	}
 
-	listResp, pathByID := listCodexRelaySessions(getCodexHomeDir(), 0, true)
-	filePath, ok := pathByID[sessionID]
+	clientMsgID := strings.TrimSpace(r.Header.Get("X-Client-Message-Id"))
+	if clientMsgID == "" {
+		clientMsgID = strings.TrimSpace(r.Header.Get("Idempotency-Key"))
+	}
+	dedupKey := ""
+	if clientMsgID != "" {
+		dedupKey = "codex-relay:" + sessionID + ":" + clientMsgID
+	}
+
+	// Acquire per-sessionId in-flight lock so concurrent double-taps/retries cannot spawn duplicate cascades.
+	unlock, acquired := acquireCodexContinueLock(sessionID, dedupKey != "")
+	if !acquired {
+		writeJSONError(w, "codex relay continue already in progress for this session", http.StatusConflict)
+		return
+	}
+	defer unlock()
+
+	sessionSummary, filePath, ok := resolveCodexSessionByID(getCodexHomeDir(), sessionID)
 	if !ok || filePath == "" {
 		writeJSONError(w, "codex session not found", http.StatusNotFound)
 		return
 	}
-	var sessionSummary CodexRelaySessionSummary
-	for _, s := range listResp.Sessions {
-		if s.ID == sessionID {
-			sessionSummary = s
-			break
+
+	relayTitle := sessionSummary.Title
+	if !strings.HasPrefix(strings.ToLower(relayTitle), "[codex]") {
+		relayTitle = "[Codex] " + relayTitle
+	}
+
+	if dedupKey != "" {
+		if cachedID := p.getCascadeDedup(dedupKey, codexContinueDedupTTL); cachedID != "" {
+			wsName := sessionSummary.WorkspaceName
+			if wsName == "" {
+				wsName = "Chat"
+			}
+			slog.Info(fmt.Sprintf("[CodexRelay] Deduplicated repeat continue via key %s -> cascade %s", clientMsgID, shortCascadeID(cachedID)))
+			writeWorkflowTemplatesJSON(w, http.StatusOK, CodexRelayContinueResponse{
+				Status:         "ok",
+				CascadeID:      cachedID,
+				Title:          relayTitle,
+				WorkspaceName:  wsName,
+				CodexSessionID: sessionID,
+			})
+			return
 		}
 	}
 
@@ -896,22 +1379,39 @@ func (p *Proxy) HandleCodexRelayContinue(w http.ResponseWriter, r *http.Request)
 		return
 	}
 
-	// Resolve target workspace: prefer explicit workspaceUri, otherwise Codex session's CWD if it exists on disk.
-	targetWS := strings.TrimSpace(req.WorkspaceURI)
-	if targetWS == "" && sessionSummary.CWD != "" {
-		if st, statErr := os.Stat(sessionSummary.CWD); statErr == nil && st.IsDir() {
-			targetWS = sessionSummary.CWD
-		}
-	}
-
+	// Resolve target workspace: prefer explicit workspaceUri (strictly validated -> 400 on invalid),
+	// otherwise Codex session's CWD if it exists on disk (with cold-start workspace discovery fallback).
+	explicitWS := strings.TrimSpace(req.WorkspaceURI)
 	wsURI := ""
 	projectID := ""
 	workspaceName := "Chat"
-	if targetWS != "" && targetWS != "file://" {
-		if resolvedWS, wsErr := validateWorkspaceDir(targetWS, true); wsErr == nil {
+
+	if explicitWS != "" && explicitWS != "file://" {
+		if isRemoteURI(explicitWS) {
+			projectID = p.FindProjectIDForWorkspaces([]string{explicitWS})
+			if projectID == "" {
+				writeJSONError(w, "invalid workspaceUri: unregistered remote workspace URI", http.StatusBadRequest)
+				return
+			}
+			wsURI = explicitWS
+			workspaceName = filepath.Base(explicitWS)
+		} else {
+			resolvedWS, wsErr := p.validateCodexWorkspaceDirWithDiscovery(explicitWS)
+			if wsErr != nil {
+				writeJSONError(w, "invalid workspaceUri: "+wsErr.Error(), http.StatusBadRequest)
+				return
+			}
 			wsURI = filePathToURI(resolvedWS)
 			workspaceName = filepath.Base(resolvedWS)
 			projectID = p.FindProjectIDForWorkspaces([]string{wsURI})
+		}
+	} else if sessionSummary.CWD != "" {
+		if st, statErr := os.Stat(sessionSummary.CWD); statErr == nil && st.IsDir() {
+			if resolvedWS, wsErr := p.validateCodexWorkspaceDirWithDiscovery(sessionSummary.CWD); wsErr == nil {
+				wsURI = filePathToURI(resolvedWS)
+				workspaceName = filepath.Base(resolvedWS)
+				projectID = p.FindProjectIDForWorkspaces([]string{wsURI})
+			}
 		}
 	}
 
@@ -961,7 +1461,7 @@ func (p *Proxy) HandleCodexRelayContinue(w http.ResponseWriter, r *http.Request)
 
 	client := p.mediumClient
 	if client == nil {
-		client = http.DefaultClient
+		client = getCodexFallbackHTTPClient()
 	}
 	startResp, err := client.Do(startReq)
 	if err != nil {
@@ -986,11 +1486,6 @@ func (p *Proxy) HandleCodexRelayContinue(w http.ResponseWriter, r *http.Request)
 
 	cascadeID := startResult.CascadeID
 	RecordCascadeCreatedAtCurrentEpoch(cascadeID)
-
-	relayTitle := sessionSummary.Title
-	if !strings.HasPrefix(strings.ToLower(relayTitle), "[codex]") {
-		relayTitle = "[Codex] " + relayTitle
-	}
 
 	// 2. Set title & lastUserViewTime annotation upstream
 	annotations := map[string]interface{}{
@@ -1018,13 +1513,16 @@ func (p *Proxy) HandleCodexRelayContinue(w http.ResponseWriter, r *http.Request)
 		}
 	}
 
-	// 3. Dispatch handover + user follow-up prompt
+	// 3. Dispatch handover + user follow-up prompt (must succeed with 2xx before persisting link!)
 	handoverPrompt := buildCodexRelayHandoverPrompt(sessionSummary, filePath, messages, req.Prompt, req.MaxHistoryMessages)
 	msgPayload := map[string]interface{}{
 		"cascadeId": cascadeID,
 		"items": []map[string]string{
 			{"text": handoverPrompt},
 		},
+	}
+	if clientMessageIDRe.MatchString(clientMsgID) {
+		msgPayload["clientMessageId"] = clientMsgID
 	}
 
 	var cfgObj interface{}
@@ -1049,20 +1547,56 @@ func (p *Proxy) HandleCodexRelayContinue(w http.ResponseWriter, r *http.Request)
 
 	msgBytes, _ := json.Marshal(msgPayload)
 	msgURL := fmt.Sprintf("https://127.0.0.1:%d/exa.language_server_pb.LanguageServerService/SendUserCascadeMessage", port)
-	if msgReq, err := http.NewRequestWithContext(r.Context(), http.MethodPost, msgURL, bytes.NewReader(msgBytes)); err == nil {
-		msgReq.Header.Set("Content-Type", "application/json")
-		msgReq.Header.Set("Connect-Protocol-Version", "1")
-		if token != "" {
-			msgReq.Header.Set("x-codeium-csrf-token", token)
-		}
-		if msgResp, err := client.Do(msgReq); err == nil {
-			msgResp.Body.Close()
-			ClearTrajectoryCache(cascadeID)
-		} else {
-			slog.Warn("[CodexRelay] Failed to dispatch handover prompt", "err", err)
-		}
+	msgReq, err := http.NewRequestWithContext(r.Context(), http.MethodPost, msgURL, bytes.NewReader(msgBytes))
+	if err != nil {
+		slog.Warn("[CodexRelay] Failed to build SendUserCascadeMessage request", "err", err)
+		writeWorkflowTemplatesJSON(w, http.StatusBadGateway, CodexRelayContinueResponse{
+			Status:         "error",
+			CascadeID:      cascadeID,
+			CodexSessionID: sessionID,
+			Error:          fmt.Sprintf("Failed to build SendUserCascadeMessage request: %v", err),
+		})
+		return
+	}
+	msgReq.Header.Set("Content-Type", "application/json")
+	msgReq.Header.Set("Connect-Protocol-Version", "1")
+	if token != "" {
+		msgReq.Header.Set("x-codeium-csrf-token", token)
 	}
 
+	msgResp, err := client.Do(msgReq)
+	if err != nil {
+		slog.Warn("[CodexRelay] Failed to dispatch handover prompt", "err", err)
+		writeWorkflowTemplatesJSON(w, http.StatusBadGateway, CodexRelayContinueResponse{
+			Status:         "error",
+			CascadeID:      cascadeID,
+			CodexSessionID: sessionID,
+			Error:          fmt.Sprintf("Failed to dispatch handover prompt: %v", err),
+		})
+		return
+	}
+	msgBody, _ := io.ReadAll(io.LimitReader(msgResp.Body, 4096))
+	msgResp.Body.Close()
+
+	if msgResp.StatusCode < 200 || msgResp.StatusCode >= 300 {
+		errText := strings.TrimSpace(string(msgBody))
+		slog.Warn("[CodexRelay] Upstream SendUserCascadeMessage rejected handover prompt", "status", msgResp.StatusCode, "body", errText)
+		writeWorkflowTemplatesJSON(w, http.StatusBadGateway, CodexRelayContinueResponse{
+			Status:         "error",
+			CascadeID:      cascadeID,
+			CodexSessionID: sessionID,
+			Error:          fmt.Sprintf("Upstream SendUserCascadeMessage error (%d): %s", msgResp.StatusCode, errText),
+		})
+		return
+	}
+
+	ClearTrajectoryCache(cascadeID)
+	p.invalidateAllTrajectories()
+	p.events.requestCheck()
+
+	if dedupKey != "" {
+		p.setCascadeDedup(dedupKey, cascadeID)
+	}
 	if err := saveCodexRelayLink(sessionID, cascadeID, sessionSummary.Title, sessionSummary.CWD); err != nil {
 		slog.Warn("[CodexRelay] Failed to persist relay link", "err", err)
 	}

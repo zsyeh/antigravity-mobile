@@ -63,6 +63,31 @@ public struct ConfirmUndoSheet: View {
                             }
                             .frame(maxWidth: .infinity, alignment: .center)
                             .padding(.vertical, 16)
+                        } else if let previewError = viewModel.revertPreviewError, !previewError.isEmpty {
+                            HStack(alignment: .top, spacing: 10) {
+                                Image(systemName: "exclamationmark.triangle.fill")
+                                    .font(.system(size: 16))
+                                    .foregroundColor(.red)
+                                    .padding(.top, 1)
+                                VStack(alignment: .leading, spacing: 4) {
+                                    Text("无法撤回该消息")
+                                        .font(.system(size: 13.5, weight: .semibold))
+                                        .foregroundColor(.red)
+                                    Text(previewError)
+                                        .font(.system(size: 12.5))
+                                        .foregroundColor(.primary.opacity(0.85))
+                                        .fixedSize(horizontal: false, vertical: true)
+                                }
+                                Spacer(minLength: 0)
+                            }
+                            .padding(12)
+                            .frame(maxWidth: .infinity, alignment: .leading)
+                            .background(Color.red.opacity(0.09))
+                            .overlay(
+                                RoundedRectangle(cornerRadius: 10, style: .continuous)
+                                    .stroke(Color.red.opacity(0.25), lineWidth: 1)
+                            )
+                            .clipShape(RoundedRectangle(cornerRadius: 10, style: .continuous))
                         } else if let preview = viewModel.revertPreview {
                             if preview.hasCodeChanges {
                                 VStack(alignment: .leading, spacing: 10) {
@@ -135,6 +160,9 @@ public struct ConfirmUndoSheet: View {
                     .buttonStyle(NativeMaterialCapsuleButtonStyle(isDestructive: false))
                     .disabled(viewModel.isReverting)
                     
+                    let isConfirmDisabled = viewModel.isReverting
+                        || viewModel.isLoadingRevertPreview
+                        || viewModel.revertPreviewError != nil
                     Button(action: {
                         viewModel.confirmUndo()
                     }) {
@@ -146,13 +174,14 @@ public struct ConfirmUndoSheet: View {
                             }
                             Text(viewModel.isReverting ? String(localized: "正在撤回...") : String(localized: "确认撤回"))
                                 .font(.system(size: 16, weight: .semibold))
-                                .foregroundColor(.red)
+                                .foregroundColor(isConfirmDisabled ? .secondary : .red)
                         }
                         .frame(maxWidth: .infinity)
                         .frame(height: 50)
                     }
-                    .buttonStyle(NativeMaterialCapsuleButtonStyle(isDestructive: true))
-                    .disabled(viewModel.isReverting)
+                    .buttonStyle(NativeMaterialCapsuleButtonStyle(isDestructive: !isConfirmDisabled))
+                    .opacity(isConfirmDisabled ? 0.55 : 1.0)
+                    .disabled(isConfirmDisabled)
                 }
                 .padding(.horizontal, 16)
                 .padding(.vertical, 14)

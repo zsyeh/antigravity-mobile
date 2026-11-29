@@ -758,6 +758,14 @@ public struct ChatMessage: Identifiable, Hashable, Sendable, Codable {
     public let toolDetails: [ToolDetailItem]?
     /// 是否为定时任务自动下发的首条提示词气泡（默认折叠为闹钟占位，点击可展开完整提示词）
     public let isScheduledTask: Bool?
+    /// 账号切换交接分割线 (`system_divider`) 对应的目标账号邮箱
+    public let handoverAccount: String?
+    /// 账号切换或 Codex 导入附带的上下文交接摘要
+    public let handoverSummary: String?
+    /// 用户消息附带的 Codex Relay 导入轮次数（> 0 时展示可折叠上下文卡片）
+    public let codexHandoverTurns: Int?
+    /// 用户消息附带的 Codex Relay 源会话 ID
+    public let codexHandoverSessionId: String?
     
     public enum MessageSender: Hashable, Sendable, Codable {
         case user
@@ -767,6 +775,7 @@ public struct ChatMessage: Identifiable, Hashable, Sendable, Codable {
         case subagent
         case workflow
         case stepPlan
+        case systemDivider
         
         private enum CodingKeys: String, CodingKey {
             case type, count, tools
@@ -791,6 +800,8 @@ public struct ChatMessage: Identifiable, Hashable, Sendable, Codable {
                 try container.encode("workflow", forKey: .type)
             case .stepPlan:
                 try container.encode("stepPlan", forKey: .type)
+            case .systemDivider:
+                try container.encode("system_divider", forKey: .type)
             }
         }
         
@@ -808,6 +819,8 @@ public struct ChatMessage: Identifiable, Hashable, Sendable, Codable {
                 self = .workflow
             case "stepPlan", "step_plan":
                 self = .stepPlan
+            case "system_divider", "systemDivider":
+                self = .systemDivider
             case "toolBatch":
                 let count = try container.decodeIfPresent(Int.self, forKey: .count) ?? 1
                 let tools = try container.decodeIfPresent([String].self, forKey: .tools) ?? []
@@ -846,7 +859,11 @@ public struct ChatMessage: Identifiable, Hashable, Sendable, Codable {
         thinkingDuration: String? = nil,
         thinkingBlocks: [ThinkingBlockItem]? = nil,
         toolDetails: [ToolDetailItem]? = nil,
-        isScheduledTask: Bool? = nil
+        isScheduledTask: Bool? = nil,
+        handoverAccount: String? = nil,
+        handoverSummary: String? = nil,
+        codexHandoverTurns: Int? = nil,
+        codexHandoverSessionId: String? = nil
     ) {
         self.model = model
         self.modelName = modelName
@@ -864,6 +881,10 @@ public struct ChatMessage: Identifiable, Hashable, Sendable, Codable {
         self.thinkingBlocks = thinkingBlocks
         self.toolDetails = toolDetails
         self.isScheduledTask = isScheduledTask
+        self.handoverAccount = handoverAccount
+        self.handoverSummary = handoverSummary
+        self.codexHandoverTurns = codexHandoverTurns
+        self.codexHandoverSessionId = codexHandoverSessionId
         self.id = id
         self.sender = sender
         self.content = content
@@ -931,6 +952,11 @@ public struct ChatMessage: Identifiable, Hashable, Sendable, Codable {
     public var isStepPlan: Bool {
         if case .stepPlan = sender { return true }
         return stepPlan != nil
+    }
+
+    public var isSystemDivider: Bool {
+        if case .systemDivider = sender { return true }
+        return false
     }
 
     public var isScheduledTaskPrompt: Bool {

@@ -175,6 +175,7 @@ public struct PaginatedMessagesResponse: Codable, Sendable {
     public let branchOrigin: SideQuestionOrigin?
     public let sideQuestions: [SideQuestionCardItem]?
     public let isScheduledTask: Bool?
+    public let sealedBeforeStepIndex: Int?
     
     public struct GatewayMessageItem: Codable, Sendable {
         public let id: String
@@ -211,6 +212,10 @@ public struct PaginatedMessagesResponse: Codable, Sendable {
         public let errorKind: String?
         public let isOverflow: Bool?
         public let isScheduledTask: Bool?
+        public let handoverAccount: String?
+        public let handoverSummary: String?
+        public let codexHandoverTurns: Int?
+        public let codexHandoverSessionId: String?
     }
 }
 
@@ -252,4 +257,5 @@ public struct FetchMessagesResult: Sendable {
     public let branchOrigin: SideQuestionOrigin?
     public let sideQuestions: [SideQuestionCardItem]?
     public let isScheduledTask: Bool?
+    public let sealedBeforeStepIndex: Int?
 }

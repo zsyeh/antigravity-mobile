@@ -281,17 +281,21 @@ func BuildQuotaResponse(live *AccountQuota, liveEmail string) (*CockpitQuotaResp
 				}
 			}
 		}
-		ApplyQuotaTokenEstimates(&out, time.Now())
+		now := time.Now()
+		ApplyQuotaTokenEstimates(&out, now)
+		ObserveQuotaSnapshot(&out, now)
 		return &out, nil
 	}
+	now := time.Now()
 	res := &CockpitQuotaResponse{
 		CurrentAccount:   live,
 		Accounts:         []AccountQuota{},
-		UpdatedAt:        time.Now().UnixMilli(),
+		UpdatedAt:        now.UnixMilli(),
 		Source:           "live",
 		CockpitInstalled: false,
 		CockpitHint:      CockpitInstallHint,
 	}
-	ApplyQuotaTokenEstimates(res, time.Now())
+	ApplyQuotaTokenEstimates(res, now)
+	ObserveQuotaSnapshot(res, now)
 	return res, nil
 }

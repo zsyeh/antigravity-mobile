@@ -10,8 +10,14 @@ extension MessageBubbleView {
         let parsed = AttachmentRules.parseBlock(message.content)
         let isVoiceMessage = VoiceTranscriptCleaner.isVoiceMessage(body: parsed.body, files: parsed.files)
         let isScheduledTaskMessage = !isVoiceMessage && (isScheduledTaskPrompt || message.isScheduledTask == true) && !parsed.body.isEmpty
+        let codexSummary = (message.handoverSummary ?? "").trimmingCharacters(in: .whitespacesAndNewlines)
+        let codexTurns = message.codexHandoverTurns ?? 0
+        let hasCodexHandover = codexTurns > 0 || !codexSummary.isEmpty
 
         return VStack(alignment: .trailing, spacing: 6) {
+            if hasCodexHandover {
+                CodexHandoverPillView(turns: codexTurns, summary: codexSummary)
+            }
             if !isVoiceMessage {
                 if userAttachmentItems.count == 1, let singleItem = userAttachmentItems.first {
                     if let url = singleItem.url {
@@ -107,10 +113,17 @@ extension MessageBubbleView {
             // 当前 Antigravity 不支持撤回接口时，调用方传 nil，菜单里就不显示这一项
             if let onUndo {
                 Section {
-                    Button(role: .destructive) {
-                        onUndo(message)
-                    } label: {
-                        Label("撤回", systemImage: "arrow.uturn.backward")
+                    if isSealedForUndo {
+                        Button {} label: {
+                            Label("已封存段落（不可撤回）", systemImage: "lock.fill")
+                        }
+                        .disabled(true)
+                    } else {
+                        Button(role: .destructive) {
+                            onUndo(message)
+                        } label: {
+                            Label("撤回", systemImage: "arrow.uturn.backward")
+                        }
                     }
                 }
             }
@@ -760,6 +773,89 @@ struct ScheduledTaskUserBubble: View {
         .buttonStyle(.plain)
         .accessibilityLabel(String(localized: "定时任务"))
         .accessibilityHint(isExpanded ? String(localized: "点击折叠提示词") : String(localized: "点击展开完整提示词"))
+    }
+}
+
+/// 用户消息附带的 Codex Relay 上下文导入胶囊：点击可展开/折叠查看导入的上下文摘要
+private struct CodexHandoverPillView: View {
+    let turns: Int
+    let summary: String
+
+    @State private var isExpanded: Bool = false
+
+    private var hasSummary: Bool {
+        !summary.isEmpty
+    }
+
+    private var titleText: String {
+        if turns > 0 {
+            return String(localized: "已导入 Codex 上下文 (\(turns) 条)")
+        }
+        return String(localized: "已导入 Codex 上下文")
+    }
+
+    private var pillLabel: some View {
+        HStack(spacing: 5) {
+            Image(systemName: "arrow.triangle.branch")
+                .font(.system(size: 10.5, weight: .semibold))
+                .foregroundColor(.indigo)
+            Text(titleText)
+                .font(.system(size: 11.5, weight: .medium))
+                .foregroundColor(.secondary)
+                .lineLimit(1)
+            if hasSummary {
+                Image(systemName: "chevron.down")
+                    .font(.system(size: 9.5, weight: .semibold))
+                    .foregroundColor(.secondary.opacity(0.85))
+                    .rotationEffect(.degrees(isExpanded ? 180 : 0))
+            }
+        }
+        .padding(.horizontal, 10)
+        .padding(.vertical, 5)
+        .background(Color.indigo.opacity(0.08))
+        .clipShape(Capsule())
+        .overlay(
+            Capsule()
+                .stroke(Color.indigo.opacity(0.2), lineWidth: 0.7)
+        )
+    }
+
+    var body: some View {
+        VStack(alignment: .trailing, spacing: 6) {
+            if hasSummary {
+                Button {
+                    UIImpactFeedbackGenerator(style: .light).impactOccurred()
+                    withAnimation(.spring(response: 0.28, dampingFraction: 0.9)) {
+                        isExpanded.toggle()
+                    }
+                } label: {
+                    pillLabel
+                }
+                .buttonStyle(.plain)
+                .accessibilityHint(isExpanded ? String(localized: "点击折叠 Codex 上下文摘要") : String(localized: "点击展开 Codex 上下文摘要"))
+            } else {
+                pillLabel
+            }
+
+            if hasSummary && isExpanded {
+                Text(summary)
+                    .font(.system(size: 11.5, design: .monospaced))
+                    .foregroundColor(.secondary)
+                    .lineSpacing(2.5)
+                    .multilineTextAlignment(.leading)
+                    .fixedSize(horizontal: false, vertical: true)
+                    .textSelection(.enabled)
+                    .padding(10)
+                    .frame(maxWidth: 320, alignment: .leading)
+                    .background(Color(uiColor: .secondarySystemBackground))
+                    .overlay(
+                        RoundedRectangle(cornerRadius: 12, style: .continuous)
+                            .stroke(Color.primary.opacity(0.08), lineWidth: 0.7)
+                    )
+                    .clipShape(RoundedRectangle(cornerRadius: 12, style: .continuous))
+                    .transition(.opacity.combined(with: .scale(scale: 0.98, anchor: .topTrailing)))
+            }
+        }
     }
 }
 

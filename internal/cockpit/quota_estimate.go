@@ -24,10 +24,16 @@ const (
 )
 
 type poolUsageEvent struct {
-	TS         int64  `json:"ts"`
-	Pool       string `json:"pool"` // "gemini_main" | "gemini_4_argon" | "claude"
-	Tokens     int64  `json:"tokens"`
-	ResponseID string `json:"rid,omitempty"`
+	TS              int64  `json:"ts"`
+	Pool            string `json:"pool"` // "gemini_main" | "gemini_4_argon" | "claude"
+	Tokens          int64  `json:"tokens"`
+	ResponseID      string `json:"rid,omitempty"`
+	AccountEmail    string `json:"acct,omitempty"`
+	Model           string `json:"model,omitempty"`
+	InputTokens     int64  `json:"in,omitempty"`
+	OutputTokens    int64  `json:"out,omitempty"`
+	CacheReadTokens int64  `json:"cr,omitempty"`
+	ThinkingTokens  int64  `json:"th,omitempty"`
 }
 
 type poolUsageDiskState struct {
@@ -162,21 +168,44 @@ func ensurePoolUsageLoadedLocked() {
 	poolUsageState = st
 }
 
-// RecordPoolUsageEvent records a timestamped token consumption event for quota token estimation.
-func RecordPoolUsageEvent(ts time.Time, model string, input, cacheRead, output int64, responseID string) {
-	total := input + cacheRead + output
-	if total <= 0 {
-		return
+// RecordPoolUsageEventForAccount records a timestamped token consumption event for both
+// quota token estimation and per-account/model/bucket usage analytics.
+func RecordPoolUsageEventForAccount(ts time.Time, accountEmail, rawModel string, inputTokens, cacheReadTokens, outputTokens, thinkingTokens int64, responseID string) {
+	if inputTokens < 0 {
+		inputTokens = 0
 	}
-	pool := PoolKeyForModel(model)
-	if pool == "" {
+	if cacheReadTokens < 0 {
+		cacheReadTokens = 0
+	}
+	if outputTokens < 0 {
+		outputTokens = 0
+	}
+	if thinkingTokens < 0 {
+		thinkingTokens = 0
+	}
+	total := inputTokens + cacheReadTokens + outputTokens
+	if total <= 0 && thinkingTokens <= 0 {
 		return
 	}
 	if ts.IsZero() {
 		ts = time.Now()
 	}
-	tsMs := ts.UnixMilli()
 	rid := strings.TrimSpace(responseID)
+
+	// Record into account/model/bucket daily analytics & active window trackers first
+	// (before flushing poolUsageState so first-time ledger bootstrap never double-counts this event).
+	RecordAccountTokenUsage(ts, accountEmail, rawModel, inputTokens, cacheReadTokens, outputTokens, thinkingTokens, rid)
+
+	if total <= 0 {
+		return
+	}
+	pool := PoolKeyForModel(rawModel)
+	if pool == "" {
+		return
+	}
+	tsMs := ts.UnixMilli()
+	acct := strings.TrimSpace(accountEmail)
+	modelName := strings.TrimSpace(rawModel)
 
 	poolUsageMu.Lock()
 	defer poolUsageMu.Unlock()
@@ -193,10 +222,16 @@ func RecordPoolUsageEvent(ts time.Time, model string, input, cacheRead, output i
 		poolUsageState.CoverageStartMs = tsMs
 	}
 	poolUsageState.Events = append(poolUsageState.Events, poolUsageEvent{
-		TS:         tsMs,
-		Pool:       pool,
-		Tokens:     total,
-		ResponseID: rid,
+		TS:              tsMs,
+		Pool:            pool,
+		Tokens:          total,
+		ResponseID:      rid,
+		AccountEmail:    acct,
+		Model:           modelName,
+		InputTokens:     inputTokens,
+		OutputTokens:    outputTokens,
+		CacheReadTokens: cacheReadTokens,
+		ThinkingTokens:  thinkingTokens,
 	})
 
 	cutoff := time.Now().Add(-poolUsageRetention).UnixMilli()
@@ -221,6 +256,11 @@ func RecordPoolUsageEvent(ts time.Time, model string, input, cacheRead, output i
 			}
 		}
 	}
+}
+
+// RecordPoolUsageEvent records a timestamped token consumption event for quota token estimation.
+func RecordPoolUsageEvent(ts time.Time, model string, input, cacheRead, output int64, responseID string) {
+	RecordPoolUsageEventForAccount(ts, "", model, input, cacheRead, output, 0, responseID)
 }
 
 func snapshotPoolUsageEvents() (events []poolUsageEvent, coverageStartMs int64) {
@@ -267,6 +307,17 @@ func saveQuotaCalLocked() {
 	}
 	_ = os.MkdirAll(filepath.Dir(quotaCalPath), 0700)
 	_ = writeFileAtomic0600(quotaCalPath, b)
+}
+
+func snapshotQuotaCalibration() map[string]bucketCalibrationEntry {
+	quotaCalMu.Lock()
+	defer quotaCalMu.Unlock()
+	ensureQuotaCalLoadedLocked()
+	cp := make(map[string]bucketCalibrationEntry, len(quotaCalEntries))
+	for k, v := range quotaCalEntries {
+		cp[k] = v
+	}
+	return cp
 }
 
 func parseQuotaResetTime(raw string) (time.Time, bool) {

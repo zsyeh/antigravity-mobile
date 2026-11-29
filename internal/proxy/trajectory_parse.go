@@ -54,40 +54,50 @@ func (p *Proxy) ParseTrajectoryDetails(rawResp *upstreamTrajectoryResp) Trajecto
 	taskProgress := extractLatestTaskProgress(steps, lastUserInputIdx)
 	activePlan, activeFocus, activeFocusStartedAt := extractActiveTurnPlanAndFocus(steps, lastUserInputIdx)
 
+	var sealedBeforeStepIndex *int
+	for i := len(allMessages) - 1; i >= 0; i-- {
+		if allMessages[i].Type == "system_divider" && allMessages[i].StepIndex != nil {
+			v := *allMessages[i].StepIndex + 1
+			sealedBeforeStepIndex = &v
+			break
+		}
+	}
+
 	details := TrajectoryDetails{
-		CascadeID:          rawResp.Trajectory.CascadeID,
-		Title:              title,
-		Status:             finalStatus,
-		HasError:           hasError,
-		ErrorMessage:       latestTurnErrorText,
-		Duration:           duration,
-		TotalSteps:         totalSteps,
-		TotalTools:         totalToolsCount,
-		WorkspaceURI:       wsURI,
-		Steps:              steps,
-		AllMessages:        allMessages,
-		TurnOutline:        turnOutline,
-		QueuedMessages:     queuedMessages,
-		RunningTasks:       runningTasks,
-		Subagents:          subagents,
-		ParentConversation: parentID,
-		SubagentRole:       subagentRole,
-		BranchOrigin:       branchOrigin,
-		ActiveModel:        activeModel,
-		ActiveModelName:    activeModelName,
-		ModelDisplayName:   modelDisplayName,
-		StartedAt:          trajectoryStartedAt(steps),
-		CascadeConfig:      activeConfig,
-		CascadeConfigRaw:   activeConfigStr,
-		CanProceed:         canProceed,
-		ProceedDismissed:   canProceed && IsProceedDismissed(rawResp.Trajectory.CascadeID, totalSteps),
-		ProceedArtifactURI: proceedArtifactURI,
-		PendingInteraction: pendingInteraction,
-		SuggestedResponses: suggestedResponses,
-		TaskProgress:       taskProgress,
-		ActiveFocus:        activeFocus,
-		ActiveFocusStarted: activeFocusStartedAt,
-		ActivePlan:         activePlan,
+		CascadeID:             rawResp.Trajectory.CascadeID,
+		Title:                 title,
+		Status:                finalStatus,
+		HasError:              hasError,
+		ErrorMessage:          latestTurnErrorText,
+		Duration:              duration,
+		TotalSteps:            totalSteps,
+		TotalTools:            totalToolsCount,
+		WorkspaceURI:          wsURI,
+		Steps:                 steps,
+		AllMessages:           allMessages,
+		TurnOutline:           turnOutline,
+		QueuedMessages:        queuedMessages,
+		RunningTasks:          runningTasks,
+		Subagents:             subagents,
+		ParentConversation:    parentID,
+		SubagentRole:          subagentRole,
+		BranchOrigin:          branchOrigin,
+		ActiveModel:           activeModel,
+		ActiveModelName:       activeModelName,
+		ModelDisplayName:      modelDisplayName,
+		StartedAt:             trajectoryStartedAt(steps),
+		CascadeConfig:         activeConfig,
+		CascadeConfigRaw:      activeConfigStr,
+		CanProceed:            canProceed,
+		ProceedDismissed:      canProceed && IsProceedDismissed(rawResp.Trajectory.CascadeID, totalSteps),
+		ProceedArtifactURI:    proceedArtifactURI,
+		PendingInteraction:    pendingInteraction,
+		SuggestedResponses:    suggestedResponses,
+		TaskProgress:          taskProgress,
+		ActiveFocus:           activeFocus,
+		ActiveFocusStarted:    activeFocusStartedAt,
+		ActivePlan:            activePlan,
+		SealedBeforeStepIndex: sealedBeforeStepIndex,
 	}
 	if parentID == "" {
 		if p.isScheduledFromTrajectoryMetadata(rawResp) {
@@ -521,7 +531,13 @@ func buildTrajectoryMessages(steps []TrajectoryStep) ([]CascadeMessageItem, int)
 			turnArtifacts = nil
 			seenArtifactURIs = make(map[string]bool)
 			text, slashCommands := s.UserInput.ExtractTextAndSlashCommands()
-			text = StripCompactHandoverPrefix(text)
+			text, handoverInfo := ExtractAndStripHandoverBlocks(text)
+			if handoverInfo.CompactSummary != "" && len(allMessages) > 0 && allMessages[len(allMessages)-1].Type == "system_divider" && allMessages[len(allMessages)-1].HandoverSummary == "" {
+				allMessages[len(allMessages)-1].HandoverSummary = handoverInfo.CompactSummary
+			}
+			if strings.TrimSpace(text) == "" && handoverInfo.CodexSummary != "" {
+				text = "继续此 Codex 会话"
+			}
 
 			var mediaList []string
 			var userImageURLs []string
@@ -604,23 +620,45 @@ func buildTrajectoryMessages(steps []TrajectoryStep) ([]CascadeMessageItem, int)
 			if (trimmed != "" && !isSystemApproval) || len(mediaList) > 0 || len(userImageURLs) > 0 || len(nonImageMediaFiles) > 0 {
 				stepIdx := idx
 				allMessages = append(allMessages, CascadeMessageItem{
-					ID:              fmt.Sprintf("step-%d", idx),
-					Type:            "user",
-					Role:            "user",
-					Text:            text,
-					Content:         text,
-					StepIndex:       &stepIdx,
-					Media:           mediaList,
-					ImageURLs:       userImageURLs,
-					SlashCommands:   slashCommands,
-					Timestamp:       s.Metadata.CreatedAt,
-					ClientMessageID: s.UserInput.ResolvedClientMessageID(),
+					ID:                     fmt.Sprintf("step-%d", idx),
+					Type:                   "user",
+					Role:                   "user",
+					Text:                   text,
+					Content:                text,
+					StepIndex:              &stepIdx,
+					Media:                  mediaList,
+					ImageURLs:              userImageURLs,
+					SlashCommands:          slashCommands,
+					Timestamp:              s.Metadata.CreatedAt,
+					ClientMessageID:        s.UserInput.ResolvedClientMessageID(),
+					HandoverSummary:        handoverInfo.CodexSummary,
+					CodexHandoverTurns:     handoverInfo.CodexTurns,
+					CodexHandoverSessionID: handoverInfo.CodexSessionID,
 				})
 			}
 			turnStartMsgIdx = len(allMessages)
 		} else if stepType == "CORTEX_STEP_TYPE_PLANNER_RESPONSE" {
 			respText := ""
 			if s.PlannerResponse != nil {
+				if isDiv, acc, label := ParseAccountSwitchMarkerStep(s.PlannerResponse.Response); isDiv {
+					flushTools()
+					insertTurnPlan()
+					pendingFocus = ""
+					pendingToolsStartedAt = ""
+					stepIdx := idx
+					allMessages = append(allMessages, CascadeMessageItem{
+						ID:              fmt.Sprintf("step-divider-%d", idx),
+						Type:            "system_divider",
+						Role:            "system",
+						Text:            label,
+						Content:         label,
+						StepIndex:       &stepIdx,
+						HandoverAccount: acc,
+						Timestamp:       s.Metadata.CreatedAt,
+					})
+					turnStartMsgIdx = len(allMessages)
+					continue
+				}
 				respText = CleanInternalSystemMessage(s.PlannerResponse.Response)
 				th := strings.TrimSpace(s.PlannerResponse.RawThinking)
 				if th == "" {

@@ -22,9 +22,21 @@ public final class ConversationListViewModel {
         }
     }
 
+    public struct FolderTabStatsSnapshot: Equatable, Sendable {
+        public let all: FolderTabStats
+        public let byFilter: [WorkspaceFilter: FolderTabStats]
+
+        public static let empty = FolderTabStatsSnapshot(all: .empty, byFilter: [:])
+
+        public func stats(for filter: WorkspaceFilter) -> FolderTabStats {
+            byFilter[filter] ?? .empty
+        }
+    }
+
     public enum WorkspaceFilter: Equatable, Hashable, Sendable {
         case codexRelay
         case starred
+        case ungrouped
         case workspace(String)
         case customFolder(String)
         case archived
@@ -32,13 +44,15 @@ public final class ConversationListViewModel {
         public var displayName: String {
             switch self {
             case .codexRelay:
-                return "codex reley"
+                return "Codex Relay"
             case .starred:
                 return String(localized: "已星标")
+            case .ungrouped:
+                return String(localized: "未分组")
             case .workspace(let name):
                 return name
             case .customFolder:
-                return String(localized: "文件夹")
+                return String(localized: "分类")
             case .archived:
                 return String(localized: "已归档")
             }
@@ -51,6 +65,11 @@ public final class ConversationListViewModel {
 
         public var isStarred: Bool {
             if case .starred = self { return true }
+            return false
+        }
+
+        public var isUngrouped: Bool {
+            if case .ungrouped = self { return true }
             return false
         }
 
@@ -74,6 +93,8 @@ public final class ConversationListViewModel {
                 return !item.isArchived && relayedCascadeIds.contains(item.id)
             case .starred:
                 return !item.isArchived && item.isStarred
+            case .ungrouped:
+                return !item.isArchived && !customFolders.contains(where: { $0.matches(item) })
             case .workspace(let name):
                 return !item.isArchived && !item.isPureChat && item.workspaceName == name
             case .customFolder(let folderId):
@@ -107,6 +128,8 @@ public final class ConversationListViewModel {
                 return "__codex_relay__"
             case .starred:
                 return "__starred__"
+            case .ungrouped:
+                return "__ungrouped__"
             case .workspace(let name):
                 return "ws:\(name)"
             case .customFolder(let id):
@@ -141,6 +164,9 @@ public final class ConversationListViewModel {
     /// True during the brief window after unarchiving the last archived item while its row
     /// finishes sliding out before exiting the `.archived` filter, preventing the empty-state flash.
     public var isAutoExitingArchive: Bool = false
+    /// Codex Relay 列表筛选条件（按工作区 / 仅看未接力）。
+    public var codexWorkspaceFilter: String? = nil
+    public var codexUnrelayedOnly: Bool = false
     public var isLoading: Bool = false
     public var errorMessage: String? = nil
     
@@ -353,6 +379,73 @@ public final class ConversationListViewModel {
         )
     }
 
+    /// 单次 O(N) 遍历同时计算全部标签页的统计快照（全部 / Codex Relay / 自定义分类 / 星标 / 未分组 / 各工作区 / 已归档）。
+    public func buildFolderTabStatsSnapshot() -> FolderTabStatsSnapshot {
+        struct MutableStats {
+            var count = 0
+            var unread = 0
+            var pending = 0
+            var working = 0
+
+            mutating func accumulate(_ item: ConversationItem) {
+                count += 1
+                if item.status.needsAction { pending += 1 }
+                if item.isUnread { unread += 1 }
+                if item.isWorking { working += 1 }
+            }
+
+            func freeze() -> FolderTabStats {
+                FolderTabStats(count: count, unreadCount: unread, pendingActionCount: pending, workingCount: working)
+            }
+        }
+
+        let customFolders = ConversationFolderStore.shared.folders
+        let relayedIds = CodexRelayStore.shared.relayedCascadeIds
+        let visible = visibleConversations
+        let archived = archivedConversations
+
+        var allAcc = MutableStats()
+        var accByFilter: [WorkspaceFilter: MutableStats] = [:]
+
+        for item in visible {
+            allAcc.accumulate(item)
+            if item.isStarred {
+                accByFilter[.starred, default: MutableStats()].accumulate(item)
+            }
+            if relayedIds.contains(item.id) {
+                accByFilter[.codexRelay, default: MutableStats()].accumulate(item)
+            }
+            if !item.isPureChat && !item.workspaceName.isEmpty {
+                accByFilter[.workspace(item.workspaceName), default: MutableStats()].accumulate(item)
+            }
+            if !customFolders.isEmpty {
+                var matchedAnyFolder = false
+                for folder in customFolders where folder.matches(item) {
+                    matchedAnyFolder = true
+                    accByFilter[.customFolder(folder.id), default: MutableStats()].accumulate(item)
+                }
+                if !matchedAnyFolder {
+                    accByFilter[.ungrouped, default: MutableStats()].accumulate(item)
+                }
+            }
+        }
+
+        if !archived.isEmpty {
+            var archAcc = MutableStats()
+            for item in archived {
+                archAcc.accumulate(item)
+            }
+            accByFilter[.archived] = archAcc
+        }
+
+        var frozen: [WorkspaceFilter: FolderTabStats] = [:]
+        frozen.reserveCapacity(accByFilter.count)
+        for (k, v) in accByFilter {
+            frozen[k] = v.freeze()
+        }
+        return FolderTabStatsSnapshot(all: allAcc.freeze(), byFilter: frozen)
+    }
+
     public var allTabStats: FolderTabStats {
         computeStats(for: visibleConversations)
     }
@@ -365,7 +458,7 @@ public final class ConversationListViewModel {
         return computeStats(for: matched)
     }
 
-    /// 按当前选中的文件夹/工作区/codex reley/已归档过滤后的会话列表。
+    /// 按当前选中的文件夹/工作区/Codex Relay/已归档过滤后的会话列表。
     public var workspaceFilteredConversations: [ConversationItem] {
         guard let filter = selectedWorkspaceFilter else { return visibleConversations }
         if filter.isArchived { return archivedConversations }
@@ -386,30 +479,50 @@ public final class ConversationListViewModel {
         }
     }
 
-    /// 供顶部横向文件夹标签栏使用的自动分类列表（已移除不自然的 Chat 文件夹）。
+    /// 供顶部横向文件夹标签栏使用的自动分类列表（已移除不自然的 Chat 文件夹；与单工作区自定义分类自动去重）。
     public var availableWorkspaceFilters: [WorkspaceFilterOption] {
+        let customFolders = ConversationFolderStore.shared.folders
+        let visible = visibleConversations
         var workspaces: [String: (count: Int, latest: Date, isScheduled: Bool)] = [:]
+        var starredCount = 0
+        var latestStarred: Date = .distantPast
+        var ungroupedCount = 0
+        var latestUngrouped: Date = .distantPast
 
-        for item in visibleConversations where !item.isPureChat {
+        for item in visible {
             let modified = item.effectiveLastModified
-            let name = item.workspaceName
-            if var entry = workspaces[name] {
-                entry.count += 1
-                if modified > entry.latest { entry.latest = modified }
-                if item.isScheduledTask { entry.isScheduled = true }
-                workspaces[name] = entry
-            } else {
-                workspaces[name] = (1, modified, item.isScheduledTask)
+            if item.isStarred {
+                starredCount += 1
+                if modified > latestStarred { latestStarred = modified }
+            }
+            if !customFolders.isEmpty && !customFolders.contains(where: { $0.matches(item) }) {
+                ungroupedCount += 1
+                if modified > latestUngrouped { latestUngrouped = modified }
+            }
+            if !item.isPureChat {
+                let name = item.workspaceName
+                if var entry = workspaces[name] {
+                    entry.count += 1
+                    if modified > entry.latest { entry.latest = modified }
+                    if item.isScheduledTask { entry.isScheduled = true }
+                    workspaces[name] = entry
+                } else {
+                    workspaces[name] = (1, modified, item.isScheduledTask)
+                }
             }
         }
 
         var result: [WorkspaceFilterOption] = []
-        let starredItems = visibleConversations.filter { $0.isStarred }
-        if !starredItems.isEmpty {
-            let latestStarred = starredItems.map(\.effectiveLastModified).max() ?? .distantPast
-            result.append(WorkspaceFilterOption(filter: .starred, count: starredItems.count, latestModified: latestStarred))
+        if ungroupedCount > 0 {
+            result.append(WorkspaceFilterOption(filter: .ungrouped, count: ungroupedCount, latestModified: latestUngrouped))
+        }
+        if starredCount > 0 {
+            result.append(WorkspaceFilterOption(filter: .starred, count: starredCount, latestModified: latestStarred))
         }
         let sortedProjects = workspaces
+            .filter { wsName, _ in
+                !customFolders.contains { $0.workspaces == [wsName] }
+            }
             .map { WorkspaceFilterOption(filter: .workspace($0.key), count: $0.value.count, latestModified: $0.value.latest, isScheduledTask: $0.value.isScheduled) }
             .sorted { a, b in
                 if a.latestModified != b.latestModified {
@@ -426,12 +539,13 @@ public final class ConversationListViewModel {
         return result
     }
 
-    /// 所有可用于自定义文件夹自动收录的工作区名称（合并活跃会话与已缓存项目）。
+    /// 所有可用于自定义文件夹自动收录的工作区名称（合并活跃会话与已缓存项目，不受顶部去重隐藏影响）。
     public var availableWorkspaceNames: [String] {
         var ordered: [String] = []
         var seen = Set<String>()
-        for opt in availableWorkspaceFilters {
-            if case .workspace(let name) = opt.filter, !name.isEmpty, seen.insert(name).inserted {
+        for item in visibleConversations where !item.isPureChat {
+            let name = item.workspaceName.trimmingCharacters(in: .whitespacesAndNewlines)
+            if !name.isEmpty && seen.insert(name).inserted {
                 ordered.append(name)
             }
         }
@@ -444,9 +558,28 @@ public final class ConversationListViewModel {
         return ordered
     }
 
-    /// 供 `codex reley` 标签展示的本机 Codex 对话列表（响应顶部搜索框过滤）。
+    /// Codex Relay 会话涉及的全部工作区名称（按最近会话顺序去重）。
+    public var availableCodexWorkspaces: [String] {
+        var ordered: [String] = []
+        var seen = Set<String>()
+        for s in CodexRelayStore.shared.sessions {
+            let ws = s.displayWorkspace.trimmingCharacters(in: .whitespacesAndNewlines)
+            if !ws.isEmpty && seen.insert(ws).inserted {
+                ordered.append(ws)
+            }
+        }
+        return ordered
+    }
+
+    /// 供 `Codex Relay` 标签展示的本机 Codex 对话列表（响应顶部搜索框、工作区筛选与仅看未接力开关）。
     public var filteredCodexRelaySessions: [CodexRelaySessionSummary] {
-        let sessions = CodexRelayStore.shared.sessions
+        var sessions = CodexRelayStore.shared.sessions
+        if codexUnrelayedOnly {
+            sessions = sessions.filter { !$0.isRelayed }
+        }
+        if let ws = codexWorkspaceFilter, !ws.isEmpty {
+            sessions = sessions.filter { $0.displayWorkspace == ws }
+        }
         let q = searchQuery.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
         guard !q.isEmpty else { return sessions }
         return sessions.filter { s in
@@ -813,7 +946,10 @@ public final class ConversationListViewModel {
         ConnectionManager.shared.ensureStarted()
         eventsClient.onChange = { [weak self] in
             guard let self else { return }
-            Task { await self.fetchConversations(isBackgroundPoll: true) }
+            Task {
+                await self.fetchConversations(isBackgroundPoll: true)
+                await ConversationFolderStore.shared.refresh(force: false)
+            }
         }
         eventsClient.onConnectionStateChange = { [weak self] _ in
             guard let self, self.pollTask != nil else { return }
@@ -868,6 +1004,8 @@ public final class ConversationListViewModel {
         contentHits = []
         isSearchingContent = false
         selectedWorkspaceFilter = nil
+        codexWorkspaceFilter = nil
+        codexUnrelayedOnly = false
         expandedBranchParentIDs.removeAll()
         searchCollapsedBranchParentIDs.removeAll()
         manuallyCollapsedActionBranchParentIDs.removeAll()
@@ -1437,6 +1575,7 @@ public final class ConversationListViewModel {
         if item.isDraft {
             cacheManager.deleteLocalDraftSession(id: item.id)
             cacheManager.clearDraft(key: item.id)
+            ConversationFolderStore.shared.removeDeletedConversation(id: item.id)
             self.conversations.removeAll(where: { $0.id == item.id })
             NotificationCenter.default.post(name: .conversationDraftDeleted, object: item.id)
             return

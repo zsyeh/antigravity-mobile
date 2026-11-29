@@ -300,6 +300,7 @@ func (p *Proxy) handleCascadeMessages(w http.ResponseWriter, r *http.Request) {
 		ActivePlan:              details.ActivePlan,
 		LiveTextTranslations:    liveTranslations,
 		IsScheduledTask:         details.IsScheduledTask,
+		SealedBeforeStepIndex:   details.SealedBeforeStepIndex,
 	})
 	if err != nil {
 		http.Error(w, err.Error(), http.StatusInternalServerError)

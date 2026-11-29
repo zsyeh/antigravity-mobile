@@ -9,6 +9,7 @@ public struct MessageBubbleView: View {
     public let isActivePlan: Bool
     public let isStreaming: Bool
     public let isScheduledTaskPrompt: Bool
+    public let isSealedForUndo: Bool
     public let onUndo: ((ChatMessage) -> Void)?
     let onExportMarkdown: (() -> Void)?
     let onCompact: (() -> Void)?
@@ -33,6 +34,7 @@ public struct MessageBubbleView: View {
         isActivePlan: Bool = false,
         isStreaming: Bool = false,
         isScheduledTaskPrompt: Bool = false,
+        isSealedForUndo: Bool = false,
         onUndo: ((ChatMessage) -> Void)? = nil,
         onExportMarkdown: (() -> Void)? = nil,
         onCompact: (() -> Void)? = nil,
@@ -50,6 +52,7 @@ public struct MessageBubbleView: View {
         self.isActivePlan = isActivePlan
         self.isStreaming = isStreaming
         self.isScheduledTaskPrompt = isScheduledTaskPrompt
+        self.isSealedForUndo = isSealedForUndo
         self.onUndo = onUndo
         self.onExportMarkdown = onExportMarkdown
         self.onCompact = onCompact
@@ -125,6 +128,8 @@ public struct MessageBubbleView: View {
                         isActivePlan: isActivePlan
                     )
                 }
+            case .systemDivider:
+                SystemDividerRowView(message: message)
             }
         }
         .padding(.horizontal, 16)

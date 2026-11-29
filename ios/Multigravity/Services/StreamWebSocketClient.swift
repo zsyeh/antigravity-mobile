@@ -56,6 +56,7 @@ public struct StreamUpdatePayload: Decodable, Sendable {
     public let branchOrigin: SideQuestionOrigin?
     public let sideQuestions: [SideQuestionCardItem]?
     public let isScheduledTask: Bool?
+    public let sealedBeforeStepIndex: Int?
 }
 
 @Observable

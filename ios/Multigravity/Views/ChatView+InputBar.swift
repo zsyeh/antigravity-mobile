@@ -1,6 +1,7 @@
 import SwiftUI
 import PhotosUI
 import AVFoundation
+import UniformTypeIdentifiers
 
 extension ChatView {
     /// 悬浮在输入栏顶部横线上方、覆盖在会话界面底部的斜杠命令/技能选择气泡弹窗
@@ -354,7 +355,8 @@ extension ChatView {
                             }
                         )
                     }
-                }
+                },
+                onPasteImages: handlePastedImages
             )
         }
         .readableChatWidth(horizontalSizeClass == .regular)
@@ -453,6 +455,7 @@ private struct ChatInputTextAndSendRow: View {
     let onStartVoiceCall: () -> Void
     let onAudioRecord: () -> Void
     let onStartDictation: () -> Void
+    let onPasteImages: (([UIImage]) -> Void)?
 
     private var hasSendableDraft: Bool {
         !viewModel.inputText.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
@@ -476,7 +479,8 @@ private struct ChatInputTextAndSendRow: View {
                     ? String(localized: "输入旁路快问（不打断主对话）...")
                     : (viewModel.isActivelyRunning ? String(localized: "向队列添加指令...") : String(localized: "发送对 Agent 的指令...")),
                 isFocused: $isInputFocused,
-                pendingSelectFirstPlaceholder: $viewModel.pendingSelectFirstPlaceholder
+                pendingSelectFirstPlaceholder: $viewModel.pendingSelectFirstPlaceholder,
+                onPasteImages: onPasteImages
             )
             .padding(.horizontal, 14)
             .padding(.vertical, 9)
@@ -1333,18 +1337,132 @@ struct AntigravityVoiceShape: Shape {
     }
 }
 
+private final class ImagePasteableUITextView: UITextView {
+    var onPasteImages: (([UIImage]) -> Void)?
+
+    private static let rawImageUTIs: [String] = [
+        "public.png",
+        "public.jpeg",
+        "public.heic",
+        "com.compuserve.gif",
+        "org.webmproject.webp"
+    ]
+
+    private static let pasteboardImageCheckUTIs: [String] = [
+        UTType.image.identifier,
+        "public.png",
+        "public.jpeg",
+        "public.heic",
+        "com.compuserve.gif",
+        "org.webmproject.webp"
+    ]
+
+    override func canPerformAction(_ action: Selector, withSender sender: Any?) -> Bool {
+        if action == #selector(UIResponderStandardEditActions.paste(_:)) {
+            let pb = UIPasteboard.general
+            if pb.hasImages || pb.contains(pasteboardTypes: Self.pasteboardImageCheckUTIs) {
+                return true
+            }
+        }
+        return super.canPerformAction(action, withSender: sender)
+    }
+
+    override func paste(_ sender: Any?) {
+        let pb = UIPasteboard.general
+        if pb.hasImages || pb.contains(pasteboardTypes: Self.pasteboardImageCheckUTIs) {
+            let extracted = Self.extractImages(from: pb)
+            if !extracted.isEmpty {
+                onPasteImages?(extracted)
+                return
+            }
+        }
+        super.paste(sender)
+    }
+
+    override func paste(itemProviders: [NSItemProvider]) {
+        let imageProviders = itemProviders.filter {
+            $0.canLoadObject(ofClass: UIImage.self) || $0.hasItemConformingToTypeIdentifier(UTType.image.identifier)
+        }
+        guard !imageProviders.isEmpty else {
+            super.paste(itemProviders: itemProviders)
+            return
+        }
+        let handler = onPasteImages
+        Task { @MainActor in
+            var loaded: [UIImage] = []
+            loaded.reserveCapacity(imageProviders.count)
+            for provider in imageProviders {
+                if let image = await Self.loadImage(from: provider) {
+                    loaded.append(image)
+                }
+            }
+            if !loaded.isEmpty {
+                handler?(loaded)
+            }
+        }
+    }
+
+    private static func extractImages(from pasteboard: UIPasteboard) -> [UIImage] {
+        if let images = pasteboard.images, !images.isEmpty {
+            return images
+        }
+        if let image = pasteboard.image {
+            return [image]
+        }
+        var extracted: [UIImage] = []
+        for item in pasteboard.items {
+            for uti in rawImageUTIs {
+                if let data = item[uti] as? Data, let img = UIImage(data: data) {
+                    extracted.append(img)
+                    break
+                }
+            }
+        }
+        if !extracted.isEmpty {
+            return extracted
+        }
+        for uti in rawImageUTIs {
+            if let data = pasteboard.data(forPasteboardType: uti), let img = UIImage(data: data) {
+                extracted.append(img)
+                break
+            }
+        }
+        return extracted
+    }
+
+    private static func loadImage(from provider: NSItemProvider) async -> UIImage? {
+        if provider.canLoadObject(ofClass: UIImage.self) {
+            return await withCheckedContinuation { continuation in
+                _ = provider.loadObject(ofClass: UIImage.self) { object, _ in
+                    continuation.resume(returning: object as? UIImage)
+                }
+            }
+        }
+        if provider.hasItemConformingToTypeIdentifier(UTType.image.identifier) {
+            return await withCheckedContinuation { continuation in
+                _ = provider.loadDataRepresentation(forTypeIdentifier: UTType.image.identifier) { data, _ in
+                    continuation.resume(returning: data.flatMap(UIImage.init(data:)))
+                }
+            }
+        }
+        return nil
+    }
+}
+
 private struct BracketPlaceholderTextInput: View {
     @Binding var text: String
     let placeholder: String
     @Binding var isFocused: Bool
     @Binding var pendingSelectFirstPlaceholder: Bool
+    var onPasteImages: (([UIImage]) -> Void)? = nil
 
     var body: some View {
         ZStack(alignment: .topLeading) {
             BracketPlaceholderUITextView(
                 text: $text,
                 isFocused: $isFocused,
-                pendingSelectFirstPlaceholder: $pendingSelectFirstPlaceholder
+                pendingSelectFirstPlaceholder: $pendingSelectFirstPlaceholder,
+                onPasteImages: onPasteImages
             )
             if text.isEmpty {
                 Text(placeholder)
@@ -1362,6 +1480,7 @@ private struct BracketPlaceholderUITextView: UIViewRepresentable {
     @Binding var text: String
     @Binding var isFocused: Bool
     @Binding var pendingSelectFirstPlaceholder: Bool
+    var onPasteImages: (([UIImage]) -> Void)? = nil
 
     private static let placeholderRegex = try? NSRegularExpression(pattern: "\\[[^\\[\\]\\n]+\\]")
 
@@ -1375,9 +1494,15 @@ private struct BracketPlaceholderUITextView: UIViewRepresentable {
         Coordinator(parent: self)
     }
 
-    func makeUIView(context: Context) -> UITextView {
-        let textView = UITextView()
+    func makeUIView(context: Context) -> ImagePasteableUITextView {
+        let textView = ImagePasteableUITextView()
         textView.delegate = context.coordinator
+        textView.onPasteImages = onPasteImages
+        textView.pasteConfiguration = UIPasteConfiguration(acceptableTypeIdentifiers: [
+            UTType.image.identifier,
+            UTType.plainText.identifier,
+            UTType.utf8PlainText.identifier
+        ])
         textView.font = .systemFont(ofSize: 16)
         textView.textColor = .label
         textView.backgroundColor = .clear
@@ -1395,8 +1520,9 @@ private struct BracketPlaceholderUITextView: UIViewRepresentable {
         return textView
     }
 
-    func updateUIView(_ uiView: UITextView, context: Context) {
+    func updateUIView(_ uiView: ImagePasteableUITextView, context: Context) {
         context.coordinator.parent = self
+        uiView.onPasteImages = onPasteImages
 
         if uiView.markedTextRange == nil && uiView.text != text {
             uiView.text = text
@@ -1442,7 +1568,7 @@ private struct BracketPlaceholderUITextView: UIViewRepresentable {
         }
     }
 
-    func sizeThatFits(_ proposal: ProposedViewSize, uiView: UITextView, context: Context) -> CGSize? {
+    func sizeThatFits(_ proposal: ProposedViewSize, uiView: ImagePasteableUITextView, context: Context) -> CGSize? {
         let targetWidth = proposal.width ?? uiView.bounds.width
         guard targetWidth > 0 else { return nil }
         let lineHeight = max(uiView.font?.lineHeight ?? 20, 22.5)

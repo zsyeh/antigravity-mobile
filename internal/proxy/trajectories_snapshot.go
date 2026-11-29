@@ -426,6 +426,35 @@ func (p *Proxy) computeGatewaySummary(ctx context.Context, allowFetch bool) *Gat
 		return nil
 	}
 
+	// Fold stitched continuation child cascades into their visible root so badge counts
+	// (running, action, unread, total_active) never double-count internal child segments.
+	var stitchedChildren []string
+	for id := range env.TrajectorySummaries {
+		if IsStitchedChildCascade(id) {
+			stitchedChildren = append(stitchedChildren, id)
+		}
+	}
+	for _, id := range stitchedChildren {
+		s := env.TrajectorySummaries[id]
+		rootID := ResolveVisibleRootCascadeID(id)
+		if rootID != "" && rootID != id && !IsDeletedCascade(rootID) && s != nil {
+			if rootSum, exists := env.TrajectorySummaries[rootID]; exists && rootSum != nil {
+				if st, _ := s["status"].(string); st == "CASCADE_RUN_STATUS_RUNNING" {
+					rootSum["status"] = "CASCADE_RUN_STATUS_RUNNING"
+				}
+				if childMod, _ := s["lastModifiedTime"].(string); childMod != "" {
+					rootMod, _ := rootSum["lastModifiedTime"].(string)
+					if childMod > rootMod {
+						rootSum["lastModifiedTime"] = childMod
+					}
+				}
+			} else {
+				env.TrajectorySummaries[rootID] = s
+			}
+		}
+		delete(env.TrajectorySummaries, id)
+	}
+
 	// Build parent map for running subagent propagation.
 	parentMap := make(map[string]string, len(env.TrajectorySummaries))
 	rawStatuses := make(map[string]string, len(env.TrajectorySummaries))

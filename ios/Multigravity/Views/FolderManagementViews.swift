@@ -14,6 +14,7 @@ public struct ConversationFolderBarView: View {
     public let onEditCustomFolder: (ConversationFolder) -> Void
     public let onDeleteCustomFolder: (ConversationFolder) -> Void
     public let onCreateFolderFromWorkspace: (String) -> Void
+    public let onNewChatInCustomFolder: ((ConversationFolder) -> Void)?
 
     @Environment(\.colorScheme) private var colorScheme
 
@@ -27,7 +28,8 @@ public struct ConversationFolderBarView: View {
         onManageFolders: @escaping () -> Void,
         onEditCustomFolder: @escaping (ConversationFolder) -> Void,
         onDeleteCustomFolder: @escaping (ConversationFolder) -> Void,
-        onCreateFolderFromWorkspace: @escaping (String) -> Void
+        onCreateFolderFromWorkspace: @escaping (String) -> Void,
+        onNewChatInCustomFolder: ((ConversationFolder) -> Void)? = nil
     ) {
         self.selectedFilter = selectedFilter
         self.allStats = allStats
@@ -39,6 +41,7 @@ public struct ConversationFolderBarView: View {
         self.onEditCustomFolder = onEditCustomFolder
         self.onDeleteCustomFolder = onDeleteCustomFolder
         self.onCreateFolderFromWorkspace = onCreateFolderFromWorkspace
+        self.onNewChatInCustomFolder = onNewChatInCustomFolder
     }
 
     private func scrollAnchorID(for filter: ConversationListViewModel.WorkspaceFilter?) -> String {
@@ -48,6 +51,8 @@ public struct ConversationFolderBarView: View {
             return "__codex_relay__"
         case .starred:
             return "__starred__"
+        case .ungrouped:
+            return "__ungrouped__"
         case .workspace(let name):
             return "ws:\(name)"
         case .customFolder(let id):
@@ -76,10 +81,10 @@ public struct ConversationFolderBarView: View {
                             onSelect(nil)
                         }
 
-                        // 2. codex reley（本机 Codex 对话读取与接力）
+                        // 2. Codex Relay（本机 Codex 对话读取与接力）
                         folderPill(
                             id: "__codex_relay__",
-                            title: "codex reley",
+                            title: "Codex Relay",
                             icon: "arrow.triangle.2.circlepath.circle.fill",
                             tint: .teal,
                             isMonospaced: false,
@@ -90,7 +95,7 @@ public struct ConversationFolderBarView: View {
                             onSelect(.codexRelay)
                         }
 
-                        // 3. 自定义文件夹（用户可排序、配色、改图标）
+                        // 3. 自定义分类（用户可排序、配色、改图标，完全独立于宿主机目录）
                         ForEach(customFolders) { folder in
                             let filter = ConversationListViewModel.WorkspaceFilter.customFolder(folder.id)
                             let stats = statsProvider(filter)
@@ -107,20 +112,27 @@ public struct ConversationFolderBarView: View {
                                 onSelect(filter)
                             }
                             .contextMenu {
+                                if let onNewChatInCustomFolder {
+                                    Button {
+                                        onNewChatInCustomFolder(folder)
+                                    } label: {
+                                        Label("在此分类新建对话", systemImage: "square.and.pencil")
+                                    }
+                                }
                                 Button {
                                     onEditCustomFolder(folder)
                                 } label: {
-                                    Label("编辑文件夹", systemImage: "pencil")
+                                    Label("编辑分类", systemImage: "pencil")
                                 }
                                 Button(role: .destructive) {
                                     onDeleteCustomFolder(folder)
                                 } label: {
-                                    Label("删除文件夹", systemImage: "trash")
+                                    Label("删除分类", systemImage: "trash")
                                 }
                             }
                         }
 
-                        // 4. 分隔线（自定义文件夹与自动工作区之间）
+                        // 4. 分隔线（自定义分类与自动工作区之间）
                         if !workspaceOptions.isEmpty {
                             RoundedRectangle(cornerRadius: 1)
                                 .fill(Color.primary.opacity(0.14))
@@ -128,13 +140,14 @@ public struct ConversationFolderBarView: View {
                                 .padding(.horizontal, 2)
                         }
 
-                        // 5. 自动工作区 / 星标 / 归档（不再展示不自然的 Chat 文件夹）
+                        // 5. 自动工作区 / 星标 / 未分组 / 归档（不再展示不自然的 Chat 文件夹）
                         ForEach(workspaceOptions) { opt in
                             let filter = opt.filter
                             let stats = statsProvider(filter)
                             let iconName: String = {
                                 switch filter {
                                 case .starred: return "star.fill"
+                                case .ungrouped: return "tray"
                                 case .archived: return "archivebox.fill"
                                 case .codexRelay: return "arrow.triangle.2.circlepath.circle.fill"
                                 case .workspace, .customFolder: return "folder.fill"
@@ -143,6 +156,7 @@ public struct ConversationFolderBarView: View {
                             let tint: Color = {
                                 switch filter {
                                 case .starred: return .orange
+                                case .ungrouped: return .secondary
                                 case .archived: return .secondary
                                 case .codexRelay: return .teal
                                 default: return .indigo
@@ -532,6 +546,7 @@ public struct FolderEditorSheet: View {
     @State private var selectedConversationIds: Set<String>
     @State private var searchQuery: String = ""
     @State private var showDeleteConfirm: Bool = false
+    @State private var showWorkspaceRules: Bool
 
     public init(
         editingFolder: ConversationFolder?,
@@ -555,6 +570,7 @@ public struct FolderEditorSheet: View {
             _selectedWorkspaces = State(initialValue: Set(folder.workspaces))
             _includePureChat = State(initialValue: folder.includePureChat)
             _selectedConversationIds = State(initialValue: Set(folder.conversationIds))
+            _showWorkspaceRules = State(initialValue: !folder.workspaces.isEmpty || folder.includePureChat)
         } else {
             _name = State(initialValue: presetWorkspace ?? "")
             _selectedIcon = State(initialValue: "folder.fill")
@@ -562,6 +578,7 @@ public struct FolderEditorSheet: View {
             _selectedWorkspaces = State(initialValue: presetWorkspace.map { [$0] } ?? [])
             _includePureChat = State(initialValue: false)
             _selectedConversationIds = State(initialValue: presetConversationId.map { [$0] } ?? [])
+            _showWorkspaceRules = State(initialValue: presetWorkspace != nil)
         }
     }
 
@@ -728,45 +745,60 @@ public struct FolderEditorSheet: View {
                     .padding(.vertical, 4)
                 }
 
-                // 自动收录规则（按工作区 / Chat）
+                // 自动收录规则（可选高级功能，默认折叠，分类完全独立于宿主机目录）
                 Section {
-                    Toggle(isOn: $includePureChat) {
-                        Label("自动收录纯对话 (Chat)", systemImage: "bubble.left.fill")
-                            .font(.system(size: 14))
-                    }
-                    .tint(activeTint)
-
-                    ForEach(availableWorkspaces, id: \.self) { wsName in
-                        let isIncluded = selectedWorkspaces.contains(wsName)
-                        Button {
-                            UIImpactFeedbackGenerator(style: .light).impactOccurred()
-                            if isIncluded {
-                                selectedWorkspaces.remove(wsName)
-                            } else {
-                                selectedWorkspaces.insert(wsName)
-                            }
-                        } label: {
-                            HStack(spacing: 10) {
-                                Image(systemName: "folder.fill")
-                                    .font(.system(size: 13))
-                                    .foregroundColor(isIncluded ? activeTint : .secondary)
-                                Text(wsName)
-                                    .font(.system(size: 14, design: .monospaced))
-                                    .foregroundColor(.primary)
-                                    .lineLimit(1)
-                                Spacer()
-                                Image(systemName: isIncluded ? "checkmark.circle.fill" : "circle")
-                                    .font(.system(size: 18))
-                                    .foregroundColor(isIncluded ? activeTint : Color(uiColor: .tertiaryLabel))
-                            }
-                            .contentShape(Rectangle())
+                    DisclosureGroup(isExpanded: $showWorkspaceRules) {
+                        Toggle(isOn: $includePureChat) {
+                            Label("自动收录纯对话 (Chat)", systemImage: "bubble.left.fill")
+                                .font(.system(size: 14))
                         }
-                        .buttonStyle(.plain)
+                        .tint(activeTint)
+
+                        ForEach(availableWorkspaces, id: \.self) { wsName in
+                            let isIncluded = selectedWorkspaces.contains(wsName)
+                            Button {
+                                UIImpactFeedbackGenerator(style: .light).impactOccurred()
+                                if isIncluded {
+                                    selectedWorkspaces.remove(wsName)
+                                } else {
+                                    selectedWorkspaces.insert(wsName)
+                                }
+                            } label: {
+                                HStack(spacing: 10) {
+                                    Image(systemName: "folder.fill")
+                                        .font(.system(size: 13))
+                                        .foregroundColor(isIncluded ? activeTint : .secondary)
+                                    Text(wsName)
+                                        .font(.system(size: 14, design: .monospaced))
+                                        .foregroundColor(.primary)
+                                        .lineLimit(1)
+                                    Spacer()
+                                    Image(systemName: isIncluded ? "checkmark.circle.fill" : "circle")
+                                        .font(.system(size: 18))
+                                        .foregroundColor(isIncluded ? activeTint : Color(uiColor: .tertiaryLabel))
+                                }
+                                .contentShape(Rectangle())
+                            }
+                            .buttonStyle(.plain)
+                        }
+                    } label: {
+                        HStack(spacing: 8) {
+                            Image(systemName: "wand.and.stars")
+                                .font(.system(size: 13.5, weight: .semibold))
+                                .foregroundColor(activeTint)
+                            Text("按宿主机工作区自动收录（可选）")
+                                .font(.system(size: 14, weight: .medium))
+                            Spacer()
+                            let ruleCount = selectedWorkspaces.count + (includePureChat ? 1 : 0)
+                            if ruleCount > 0 {
+                                Text("\(ruleCount) 条")
+                                    .font(.system(size: 11.5, weight: .semibold))
+                                    .foregroundColor(activeTint)
+                            }
+                        }
                     }
-                } header: {
-                    Text("自动收录工作区（可选）")
                 } footer: {
-                    Text("开启后，对应工作区的新旧会话都会自动出现在此文件夹内。")
+                    Text("分类独立存在，无需依赖 Linux 本地文件夹；如希望某个工作区的会话自动归入，可展开上方高级规则。")
                 }
 
                 // 手动勾选会话

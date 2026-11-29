@@ -505,7 +505,15 @@ func (p *Proxy) fetchHistoricalSegmentTrajectory(ctx context.Context, cascadeID 
 		staleData = cached.data
 		if len(cached.data.Trajectory.Steps) > 0 && cached.data.Status != "CASCADE_RUN_STATUS_RUNNING" {
 			data := cached.data
+			needsTouch := time.Since(cached.fetchedAt) > 30*time.Second
 			defaultTrajCache.trajCacheMu.RUnlock()
+			if needsTouch {
+				defaultTrajCache.trajCacheMu.Lock()
+				if cur, still := defaultTrajCache.trajCache[cascadeID]; still && cur == cached {
+					cur.fetchedAt = time.Now()
+				}
+				defaultTrajCache.trajCacheMu.Unlock()
+			}
 			saveSealedSegmentToDisk(cascadeID, data)
 			return data, nil
 		}
@@ -585,101 +593,103 @@ func (p *Proxy) fetchUpstreamTrajectoryWithMaxAgeContext(ctx context.Context, ca
 		defaultTrajCache.trajCacheMu.RUnlock()
 	}
 
-	var combined *upstreamTrajectoryResp
-	var allSteps []TrajectoryStep
+	return trajFlights.doCtx(ctx, stitchedKey, func(flightCtx context.Context) (*upstreamTrajectoryResp, error) {
+		var combined *upstreamTrajectoryResp
+		var allSteps []TrajectoryStep
 
-	for i, seg := range segments {
-		var segResp *upstreamTrajectoryResp
-		var err error
-		if i < len(segments)-1 {
-			segResp, err = p.fetchHistoricalSegmentTrajectory(ctx, seg.CascadeID, port, token)
-		} else {
-			defaultTrajCache.trajCacheMu.RLock()
-			var prevLeafData *upstreamTrajectoryResp
-			if cached, ok := defaultTrajCache.trajCache[seg.CascadeID]; ok && cached != nil && cached.data != nil {
-				prevLeafData = cached.data
-			}
-			defaultTrajCache.trajCacheMu.RUnlock()
-
-			segResp, err = p.fetchSingleSegmentTrajectory(ctx, seg.CascadeID, port, token, maxAge)
-			if err != nil && !errors.Is(err, errUpstreamTrajectoryTooLarge) && port > 0 && (ctx == nil || ctx.Err() == nil) {
-				if loadErr := p.LoadTrajectory(seg.CascadeID, port, token); loadErr == nil {
-					defaultTrajCache.trajCacheMu.Lock()
-					delete(defaultTrajCache.trajCache, seg.CascadeID)
-					defaultTrajCache.trajCacheMu.Unlock()
-					trajFlights.forget(seg.CascadeID)
-					if retryResp, retryErr := p.fetchSingleSegmentTrajectory(ctx, seg.CascadeID, port, token, 0); retryErr == nil && retryResp != nil {
-						segResp, err = retryResp, nil
-					}
-				}
-			}
-			if (err != nil || segResp == nil) && prevLeafData != nil {
-				segResp, err = prevLeafData, nil
-			}
-		}
-		if err != nil || segResp == nil {
-			// If any segment fails and has no cached fallback, return the last complete stitched snapshot
-			// (or error) rather than silently omitting a segment and shifting all step indices backwards.
-			if stitchedKey != "" {
+		for i, seg := range segments {
+			var segResp *upstreamTrajectoryResp
+			var err error
+			if i < len(segments)-1 {
+				segResp, err = p.fetchHistoricalSegmentTrajectory(flightCtx, seg.CascadeID, port, token)
+			} else {
 				defaultTrajCache.trajCacheMu.RLock()
-				if prevCombined, ok := defaultTrajCache.trajCache[stitchedKey]; ok && prevCombined != nil && prevCombined.data != nil {
-					data := prevCombined.data
-					defaultTrajCache.trajCacheMu.RUnlock()
-					return data, nil
+				var prevLeafData *upstreamTrajectoryResp
+				if cached, ok := defaultTrajCache.trajCache[seg.CascadeID]; ok && cached != nil && cached.data != nil {
+					prevLeafData = cached.data
 				}
 				defaultTrajCache.trajCacheMu.RUnlock()
+
+				segResp, err = p.fetchSingleSegmentTrajectory(flightCtx, seg.CascadeID, port, token, maxAge)
+				if err != nil && !errors.Is(err, errUpstreamTrajectoryTooLarge) && port > 0 && (flightCtx == nil || flightCtx.Err() == nil) {
+					if loadErr := p.LoadTrajectory(seg.CascadeID, port, token); loadErr == nil {
+						defaultTrajCache.trajCacheMu.Lock()
+						delete(defaultTrajCache.trajCache, seg.CascadeID)
+						defaultTrajCache.trajCacheMu.Unlock()
+						trajFlights.forget(seg.CascadeID)
+						if retryResp, retryErr := p.fetchSingleSegmentTrajectory(flightCtx, seg.CascadeID, port, token, 0); retryErr == nil && retryResp != nil {
+							segResp, err = retryResp, nil
+						}
+					}
+				}
+				if (err != nil || segResp == nil) && prevLeafData != nil {
+					segResp, err = prevLeafData, nil
+				}
 			}
-			if err != nil {
-				return nil, err
+			if err != nil || segResp == nil {
+				// If any segment fails and has no cached fallback, return the last complete stitched snapshot
+				// (or error) rather than silently omitting a segment and shifting all step indices backwards.
+				if stitchedKey != "" {
+					defaultTrajCache.trajCacheMu.RLock()
+					if prevCombined, ok := defaultTrajCache.trajCache[stitchedKey]; ok && prevCombined != nil && prevCombined.data != nil {
+						data := prevCombined.data
+						defaultTrajCache.trajCacheMu.RUnlock()
+						return data, nil
+					}
+					defaultTrajCache.trajCacheMu.RUnlock()
+				}
+				if err != nil {
+					return nil, err
+				}
+				return nil, fmt.Errorf("segment trajectory %s unavailable", seg.CascadeID)
 			}
-			return nil, fmt.Errorf("segment trajectory %s unavailable", seg.CascadeID)
+			if combined == nil {
+				cp := *segResp
+				combined = &cp
+			}
+			if i > 0 {
+				allSteps = append(allSteps, makeAccountSwitchMarkerStep(seg.AccountID, seg.CreatedAt))
+			}
+			allSteps = append(allSteps, segResp.Trajectory.Steps...)
+			if i == len(segments)-1 {
+				combined.Status = segResp.Status
+				combined.PendingAgentMessages = segResp.PendingAgentMessages
+				if segResp.Trajectory.TrajectoryID != "" {
+					combined.Trajectory.TrajectoryID = segResp.Trajectory.TrajectoryID
+				}
+				if len(segResp.Trajectory.ExecutorMetadatas) > 0 {
+					combined.Trajectory.ExecutorMetadatas = segResp.Trajectory.ExecutorMetadatas
+				}
+			}
 		}
 		if combined == nil {
-			cp := *segResp
-			combined = &cp
+			return p.fetchSingleSegmentTrajectory(flightCtx, cascadeID, port, token, maxAge)
 		}
-		if i > 0 {
-			allSteps = append(allSteps, makeAccountSwitchMarkerStep(seg.AccountID, seg.CreatedAt))
-		}
-		allSteps = append(allSteps, segResp.Trajectory.Steps...)
-		if i == len(segments)-1 {
-			combined.Status = segResp.Status
-			combined.PendingAgentMessages = segResp.PendingAgentMessages
-			if segResp.Trajectory.TrajectoryID != "" {
-				combined.Trajectory.TrajectoryID = segResp.Trajectory.TrajectoryID
-			}
-			if len(segResp.Trajectory.ExecutorMetadatas) > 0 {
-				combined.Trajectory.ExecutorMetadatas = segResp.Trajectory.ExecutorMetadatas
-			}
-		}
-	}
-	if combined == nil {
-		return p.fetchSingleSegmentTrajectory(ctx, cascadeID, port, token, maxAge)
-	}
-	combined.Trajectory.CascadeID = rootID
-	combined.Trajectory.Steps = allSteps
+		combined.Trajectory.CascadeID = rootID
+		combined.Trajectory.Steps = allSteps
 
-	if stitchedKey != "" {
-		sig := rawTrajectorySignature(combined)
-		defaultTrajCache.trajCacheMu.Lock()
-		var prevParsed *TrajectoryDetails
-		var prevSig string
-		if prev, ok := defaultTrajCache.trajCache[stitchedKey]; ok && prev != nil && prev.parsed != nil && prev.parsedSig == sig {
-			prevParsed = prev.parsed
-			prevSig = prev.parsedSig
+		if stitchedKey != "" {
+			sig := rawTrajectorySignature(combined)
+			defaultTrajCache.trajCacheMu.Lock()
+			var prevParsed *TrajectoryDetails
+			var prevSig string
+			if prev, ok := defaultTrajCache.trajCache[stitchedKey]; ok && prev != nil && prev.parsed != nil && prev.parsedSig == sig {
+				prevParsed = prev.parsed
+				prevSig = prev.parsedSig
+			}
+			defaultTrajCache.trajCache[stitchedKey] = &trajectoryCacheEntry{
+				fetchedAt: time.Now(),
+				port:      port,
+				data:      combined,
+				parsedSig: prevSig,
+				parsed:    prevParsed,
+			}
+			defaultTrajCache.evictTrajCacheLocked()
+			defaultTrajCache.trajCacheMu.Unlock()
 		}
-		defaultTrajCache.trajCache[stitchedKey] = &trajectoryCacheEntry{
-			fetchedAt: time.Now(),
-			port:      port,
-			data:      combined,
-			parsedSig: prevSig,
-			parsed:    prevParsed,
-		}
-		defaultTrajCache.evictTrajCacheLocked()
-		defaultTrajCache.trajCacheMu.Unlock()
-	}
 
-	return combined, nil
+		return combined, nil
+	})
 }
 
 // trajFlightGroup is a minimal singleflight keyed by cascade ID.
@@ -1231,10 +1241,11 @@ func (p *Proxy) FetchRawCascadeSummariesWithMaxAge(maxAge time.Duration) (map[st
 		s := summaries[id]
 		rootID := ResolveVisibleRootCascadeID(id)
 		if rootID != "" && rootID != id && !IsDeletedCascade(rootID) && s != nil {
-			if status, _ := s["status"].(string); status == "CASCADE_RUN_STATUS_RUNNING" {
-				runningSubagents[rootID] = true
-			}
+			status, _ := s["status"].(string)
 			if rootSum, exists := summaries[rootID]; exists && rootSum != nil {
+				if status == "CASCADE_RUN_STATUS_RUNNING" {
+					rootSum["status"] = "CASCADE_RUN_STATUS_RUNNING"
+				}
 				if sc, ok := s["stepCount"].(float64); ok && sc > 0 {
 					rootSC, _ := rootSum["stepCount"].(float64)
 					rootSum["stepCount"] = rootSC + sc
@@ -1505,6 +1516,7 @@ func (p *Proxy) fetchUpstreamGeneratorMetadata(cascadeID string, port int, token
 	if port <= 0 || cascadeID == "" {
 		return nil
 	}
+	visibleRootID := ResolveVisibleRootCascadeID(cascadeID)
 	cascadeID = ResolveActiveCascadeID(cascadeID)
 
 	reqOffset := 0
@@ -1515,7 +1527,7 @@ func (p *Proxy) fetchUpstreamGeneratorMetadata(cascadeID string, port int, token
 		if time.Since(entry.at) < 1200*time.Millisecond {
 			cached := entry.item
 			contextMeterCacheMu.Unlock()
-			return p.enrichContextMeter(cascadeID, cached)
+			return p.enrichContextMeter(visibleRootID, cached)
 		}
 		reqOffset = entry.nextOffset
 		prevItem = entry.item
@@ -1568,18 +1580,18 @@ func (p *Proxy) fetchUpstreamGeneratorMetadata(cascadeID string, port int, token
 
 	item, sum, ok := doQuery(reqOffset)
 	if !ok {
-		return p.enrichContextMeter(cascadeID, prevItem)
+		return p.enrichContextMeter(visibleRootID, prevItem)
 	}
 	// If trajectory reverted or tail slice had no chat model metrics, fall back to full offset=0 once.
 	if reqOffset > 0 && (item == nil || (!sum.hasMetrics && prevItem != nil)) {
 		reqOffset = 0
 		item, sum, ok = doQuery(0)
 		if !ok {
-			return p.enrichContextMeter(cascadeID, prevItem)
+			return p.enrichContextMeter(visibleRootID, prevItem)
 		}
 	}
 	if item == nil {
-		return p.enrichContextMeter(cascadeID, nil)
+		return p.enrichContextMeter(visibleRootID, nil)
 	}
 
 	if !sum.explicitMax && sum.model != "" {
@@ -1612,7 +1624,8 @@ func (p *Proxy) fetchUpstreamGeneratorMetadata(cascadeID string, port int, token
 			cockpit.RecordModelSpeedSample(item.ModelName, item.TokensPerSecond, item.TimeToFirstToken, lastRespID, time.Now())
 		}
 		if item.InputTokens+item.CacheReadTokens+item.OutputTokens > 0 && lastRespID != "" {
-			cockpit.RecordPoolUsageEvent(time.Now(), item.ModelName, item.InputTokens, item.CacheReadTokens, item.OutputTokens, lastRespID)
+			activeEmail, _, _ := p.GetActiveUserStatus()
+			cockpit.RecordPoolUsageEventForAccount(time.Now(), activeEmail, item.ModelName, item.InputTokens, item.CacheReadTokens, item.OutputTokens, item.ThinkingTokens, lastRespID)
 		}
 	}
 
@@ -1634,7 +1647,7 @@ func (p *Proxy) fetchUpstreamGeneratorMetadata(cascadeID string, port int, token
 	}
 	contextMeterCacheMu.Unlock()
 
-	return p.enrichContextMeter(cascadeID, item)
+	return p.enrichContextMeter(visibleRootID, item)
 }
 
 func (p *Proxy) enrichContextMeter(cascadeID string, base *ContextMeterItem) *ContextMeterItem {
