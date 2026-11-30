@@ -4,6 +4,7 @@ import (
 	"encoding/json"
 	"fmt"
 	"io"
+	"math"
 	"net/http"
 	"os"
 	"path/filepath"
@@ -189,7 +190,73 @@ func FetchLiveQuota(client *http.Client, baseURL, token string) (*AccountQuota, 
 	if isArgonMergedIntoGemini(acc, hasDedicatedArgonBucket, argonMergedInGeminiGroup) {
 		acc.Gemini4Argon = nil
 	}
+
+	// Guard against mid-fetch auth reload in the language server (e.g. a competing CLI process
+	// overwriting antigravity-oauth-token between GetUserStatus and RetrieveUserQuotaSummary).
+	if sumErr == nil && liveQuotaContradictsStatus(acc, us.UserStatus.CascadeModelConfigData.ClientModelConfigs) {
+		if verifyBody, vErr := lsCall(client, baseURL, token, "GetUserStatus"); vErr == nil {
+			var verify struct {
+				UserStatus struct {
+					Email string `json:"email"`
+				} `json:"userStatus"`
+			}
+			if json.Unmarshal(verifyBody, &verify) == nil {
+				vEmail := strings.TrimSpace(verify.UserStatus.Email)
+				if vEmail != "" && !strings.EqualFold(vEmail, email) {
+					return nil, fmt.Errorf("language server active account changed mid-fetch (%s -> %s)", email, vEmail)
+				}
+			}
+		}
+	}
+
 	return acc, nil
+}
+
+func liveQuotaContradictsStatus(acc *AccountQuota, models []struct {
+	Label     string `json:"label"`
+	ModelID   string `json:"modelId"`
+	QuotaInfo struct {
+		RemainingFraction *float64 `json:"remainingFraction"`
+		ResetTime         string   `json:"resetTime"`
+	} `json:"quotaInfo"`
+}) bool {
+	if acc == nil || len(models) == 0 {
+		return false
+	}
+	checkPool := func(modelFrac float64, buckets ...*QuotaMetric) bool {
+		minBucket := 2.0
+		hasBucket := false
+		for _, b := range buckets {
+			if b != nil && !b.IsPlaceholder {
+				f := effectiveQuotaFraction(b)
+				if !hasBucket || f < minBucket {
+					minBucket = f
+					hasBucket = true
+				}
+			}
+		}
+		if !hasBucket {
+			return false
+		}
+		return math.Abs(minBucket-modelFrac) > 0.25
+	}
+	for _, m := range models {
+		if m.QuotaInfo.RemainingFraction == nil {
+			continue
+		}
+		l := strings.ToLower(m.Label + " " + m.ModelID)
+		switch {
+		case strings.Contains(l, "claude"):
+			if checkPool(*m.QuotaInfo.RemainingFraction, acc.Claude5h, acc.ClaudeWeekly) {
+				return true
+			}
+		case strings.Contains(l, "gemini") && !isArgonModelOrBucket(l):
+			if checkPool(*m.QuotaInfo.RemainingFraction, acc.Gemini5h, acc.GeminiWeekly) {
+				return true
+			}
+		}
+	}
+	return false
 }
 
 // LiveQuotaClient returns the shared local-TLS HTTP client for language server calls.
@@ -234,8 +301,13 @@ func BuildQuotaResponse(live *AccountQuota, liveEmail string) (*CockpitQuotaResp
 		out.Accounts = append([]AccountQuota(nil), resp.Accounts...) // don't mutate the shared cache
 		out.Source = "cockpit"
 		out.CockpitInstalled = true
+		if live == nil && strings.TrimSpace(liveEmail) == "" {
+			out.CurrentAccountFallback = true
+		}
 		if live != nil && out.CurrentAccount != nil &&
-			strings.EqualFold(out.CurrentAccount.Email, live.Email) {
+			strings.EqualFold(out.CurrentAccount.Email, live.Email) &&
+			(live.UpdatedAt == 0 || out.CurrentAccount.UpdatedAt == 0 || live.UpdatedAt >= out.CurrentAccount.UpdatedAt) {
+			out.CurrentAccountFallback = false
 			merged := *out.CurrentAccount
 			if live.SubscriptionTier != "" {
 				merged.SubscriptionTier = live.SubscriptionTier

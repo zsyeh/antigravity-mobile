@@ -101,21 +101,22 @@ type QuotaResetEvent struct {
 }
 
 type bucketWindowTracker struct {
-	AccountID         string  `json:"account_id,omitempty"`
-	AccountEmail      string  `json:"account_email,omitempty"`
-	Bucket            string  `json:"bucket"`
-	HasQuotaReading   bool    `json:"has_quota_reading,omitempty"`
-	LastPct           float64 `json:"last_pct"`
-	LastResetMs       int64   `json:"last_reset_ms,omitempty"`
-	LastResetRaw      string  `json:"last_reset_raw,omitempty"`
-	LastObservedMs    int64   `json:"last_observed_ms,omitempty"`
-	WindowStartMs     int64   `json:"window_start_ms,omitempty"`
-	WindowConsumedPct float64 `json:"window_consumed_pct"`
-	WindowTokens      int64   `json:"window_tokens"`
-	WindowInput       int64   `json:"window_input"`
-	WindowOutput      int64   `json:"window_output"`
-	WindowCache       int64   `json:"window_cache"`
-	WindowSteps       int     `json:"window_steps"`
+	AccountID             string  `json:"account_id,omitempty"`
+	AccountEmail          string  `json:"account_email,omitempty"`
+	Bucket                string  `json:"bucket"`
+	HasQuotaReading       bool    `json:"has_quota_reading,omitempty"`
+	LastPct               float64 `json:"last_pct"`
+	LastResetMs           int64   `json:"last_reset_ms,omitempty"`
+	LastResetRaw          string  `json:"last_reset_raw,omitempty"`
+	LastObservedMs        int64   `json:"last_observed_ms,omitempty"`
+	LastMetricUpdatedAtMs int64   `json:"last_metric_updated_at_ms,omitempty"`
+	WindowStartMs         int64   `json:"window_start_ms,omitempty"`
+	WindowConsumedPct     float64 `json:"window_consumed_pct"`
+	WindowTokens          int64   `json:"window_tokens"`
+	WindowInput           int64   `json:"window_input"`
+	WindowOutput          int64   `json:"window_output"`
+	WindowCache           int64   `json:"window_cache"`
+	WindowSteps           int     `json:"window_steps"`
 }
 
 type quotaResetDiskState struct {
@@ -633,6 +634,19 @@ func RecordAccountSwitch(ev AccountSwitchEvent) AccountSwitchEvent {
 	return defaultSwitchHistory.recordLocked(ev)
 }
 
+var (
+	externalSwitchCbMu sync.RWMutex
+	externalSwitchCb   func(ev AccountSwitchEvent, competing []CompetingAgyProcess)
+)
+
+// SetExternalSwitchCallback registers a hook invoked asynchronously when a verified external
+// account switch is recorded (along with any competing interactive agy processes detected).
+func SetExternalSwitchCallback(fn func(ev AccountSwitchEvent, competing []CompetingAgyProcess)) {
+	externalSwitchCbMu.Lock()
+	externalSwitchCb = fn
+	externalSwitchCbMu.Unlock()
+}
+
 func observeActiveAccountAt(accountID, email string, now time.Time) {
 	accountID = strings.TrimSpace(accountID)
 	email = strings.TrimSpace(email)
@@ -644,7 +658,6 @@ func observeActiveAccountAt(accountID, email string, now time.Time) {
 	}
 
 	defaultSwitchHistory.mu.Lock()
-	defer defaultSwitchHistory.mu.Unlock()
 	defaultSwitchHistory.ensureLoadedLocked()
 
 	prevID := defaultSwitchHistory.state.LastKnownAccountID
@@ -655,6 +668,7 @@ func observeActiveAccountAt(accountID, email string, now time.Time) {
 		defaultSwitchHistory.state.LastKnownAccountID = accountID
 		defaultSwitchHistory.state.LastKnownEmail = email
 		defaultSwitchHistory.saveLocked()
+		defaultSwitchHistory.mu.Unlock()
 		return
 	}
 
@@ -671,10 +685,12 @@ func observeActiveAccountAt(accountID, email string, now time.Time) {
 		if changed {
 			defaultSwitchHistory.saveLocked()
 		}
+		defaultSwitchHistory.mu.Unlock()
 		return
 	}
 
-	defaultSwitchHistory.recordLocked(AccountSwitchEvent{
+	prevCount := defaultSwitchHistory.state.TotalSwitchCount
+	ev := defaultSwitchHistory.recordLocked(AccountSwitchEvent{
 		TimestampMs:   now.UnixMilli(),
 		FromAccountID: prevID,
 		FromEmail:     prevEmail,
@@ -683,6 +699,19 @@ func observeActiveAccountAt(accountID, email string, now time.Time) {
 		Trigger:       SwitchTriggerExternal,
 		Reason:        "external_account_change",
 	})
+	recordedNew := defaultSwitchHistory.state.TotalSwitchCount > prevCount && ev.Trigger == SwitchTriggerExternal
+	defaultSwitchHistory.mu.Unlock()
+
+	if recordedNew {
+		externalSwitchCbMu.RLock()
+		cb := externalSwitchCb
+		externalSwitchCbMu.RUnlock()
+		if cb != nil {
+			go func(switchEv AccountSwitchEvent) {
+				cb(switchEv, DetectCompetingAgyProcesses())
+			}(ev)
+		}
+	}
 }
 
 // ObserveActiveAccount tracks the active account and records an external switch when it changes
@@ -854,7 +883,7 @@ func classifyQuotaResetKind(bucket string, prevPct, curPct float64, prevResetMs,
 	jump := curPct - prevPct
 	isEarly := prevResetMs > 0 && nowMs < prevResetMs-earlyMargin.Milliseconds()
 
-	if isEarly && curPct >= 95.0 && (jump >= 20.0 || resetShifted) {
+	if isEarly && curPct >= 95.0 && jump >= quotaResetJumpMinPct && (jump >= 20.0 || resetShifted) {
 		return QuotaResetKindBonus
 	}
 	if resetShifted {
@@ -924,14 +953,17 @@ func ObserveQuotaSnapshot(resp *CockpitQuotaResponse, now time.Time) {
 		now = time.Now()
 	}
 
-	// 1. Observe active account for external switch detection.
-	if resp.CurrentAccount != nil {
-		observeActiveAccountAt(resp.CurrentAccount.ID, resp.CurrentAccount.Email, now)
-	} else {
-		for i := range resp.Accounts {
-			if resp.Accounts[i].IsCurrent {
-				observeActiveAccountAt(resp.Accounts[i].ID, resp.Accounts[i].Email, now)
-				break
+	// 1. Observe active account for external switch detection (skip when CurrentAccount was only
+	// resolved from Cockpit fallback files because live Language Server identity was unavailable).
+	if !resp.CurrentAccountFallback {
+		if resp.CurrentAccount != nil {
+			observeActiveAccountAt(resp.CurrentAccount.ID, resp.CurrentAccount.Email, now)
+		} else {
+			for i := range resp.Accounts {
+				if resp.Accounts[i].IsCurrent {
+					observeActiveAccountAt(resp.Accounts[i].ID, resp.Accounts[i].Email, now)
+					break
+				}
 			}
 		}
 	}
@@ -999,6 +1031,9 @@ func ObserveQuotaSnapshot(resp *CockpitQuotaResponse, now time.Time) {
 				prev.HasQuotaReading = true
 				prev.LastPct = curPct
 				prev.LastObservedMs = nowMs
+				if acc.UpdatedAt > 0 {
+					prev.LastMetricUpdatedAtMs = acc.UpdatedAt
+				}
 				if hasReset {
 					prev.LastResetMs = resetMs
 					prev.LastResetRaw = m.ResetTime
@@ -1010,6 +1045,12 @@ func ObserveQuotaSnapshot(resp *CockpitQuotaResponse, now time.Time) {
 				continue
 			}
 
+			// Guard against out-of-order / stale cached snapshots arriving after a fresher live reading
+			// (e.g. during daemon restart when BuildQuotaResponse falls back to an older remote cache).
+			if acc.UpdatedAt > 0 && prev.LastMetricUpdatedAtMs > 0 && acc.UpdatedAt < prev.LastMetricUpdatedAtMs {
+				continue
+			}
+
 			if acc.ID != "" {
 				prev.AccountID = acc.ID
 			}
@@ -1018,10 +1059,38 @@ func ObserveQuotaSnapshot(resp *CockpitQuotaResponse, now time.Time) {
 			}
 
 			resetShifted := hasReset && prev.LastResetMs > 0 && (resetMs-prev.LastResetMs) > quotaResetShiftThresholdMs
+			deltaDown := prev.LastPct - curPct
 			jumpedUp := (curPct - prev.LastPct) >= quotaResetJumpMinPct
 
-			if resetShifted || jumpedUp {
-				// Emit a reset event whenever quota actually jumped or the prior window had usage.
+			if resetShifted && deltaDown > quotaConsumptionMinDeltaPct {
+				// Quota decreased while the reset timestamp moved forward (e.g. a full 100% bucket
+				// had its first spend and opened a new rolling window: 100% -> 98.46%).
+				// Never misclassify a decrease as a bonus/scheduled reset, and never lose the delta.
+				if prev.LastPct >= 99.5 {
+					prev.WindowStartMs = nowMs
+					prev.WindowConsumedPct = 0
+					if prev.LastResetMs > 0 && prev.LastResetMs < nowMs {
+						prev.WindowTokens = 0
+						prev.WindowInput = 0
+						prev.WindowOutput = 0
+						prev.WindowCache = 0
+						prev.WindowSteps = 0
+					}
+				}
+				prev.WindowConsumedPct += deltaDown
+				ledgerDeltas = append(ledgerDeltas, ledgerQuotaDelta{
+					date:         dateStr,
+					accountKey:   acctKey,
+					accountID:    prev.AccountID,
+					accountEmail: prev.AccountEmail,
+					bucket:       item.key,
+					pctDelta:     deltaDown,
+					tsMs:         nowMs,
+				})
+				defaultQuotaResets.dirty = true
+			} else if resetShifted || jumpedUp {
+				// Emit a reset event whenever quota actually jumped or the prior window had usage
+				// (and remaining quota did not decrease).
 				// This avoids spamming noise for untouched 100% idle backup accounts whose clock rolls over.
 				hasPriorActivity := jumpedUp || prev.LastPct < 99.5 || prev.WindowConsumedPct > quotaConsumptionMinDeltaPct || prev.WindowTokens > 0
 				if hasPriorActivity {
@@ -1078,15 +1147,15 @@ func ObserveQuotaSnapshot(resp *CockpitQuotaResponse, now time.Time) {
 				prev.WindowCache = 0
 				prev.WindowSteps = 0
 				defaultQuotaResets.dirty = true
-			} else if delta := prev.LastPct - curPct; delta > quotaConsumptionMinDeltaPct {
-				prev.WindowConsumedPct += delta
+			} else if deltaDown > quotaConsumptionMinDeltaPct {
+				prev.WindowConsumedPct += deltaDown
 				ledgerDeltas = append(ledgerDeltas, ledgerQuotaDelta{
 					date:         dateStr,
 					accountKey:   acctKey,
 					accountID:    prev.AccountID,
 					accountEmail: prev.AccountEmail,
 					bucket:       item.key,
-					pctDelta:     delta,
+					pctDelta:     deltaDown,
 					tsMs:         nowMs,
 				})
 				defaultQuotaResets.dirty = true
@@ -1097,6 +1166,9 @@ func ObserveQuotaSnapshot(resp *CockpitQuotaResponse, now time.Time) {
 			}
 			prev.LastPct = curPct
 			prev.LastObservedMs = nowMs
+			if acc.UpdatedAt > prev.LastMetricUpdatedAtMs {
+				prev.LastMetricUpdatedAtMs = acc.UpdatedAt
+			}
 			if hasReset {
 				prev.LastResetMs = resetMs
 				prev.LastResetRaw = m.ResetTime

@@ -211,6 +211,7 @@ func SwitchAccount(accountID string) (err error) {
 		if sErr != nil {
 			return sErr
 		}
+		warnCompetingAgyProcesses("account_switch")
 		return nil
 	}
 

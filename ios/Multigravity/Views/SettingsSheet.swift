@@ -843,10 +843,17 @@ public struct SettingsSheet: View {
 private struct NotificationAlertsSettingsView: View {
     @State private var pushManager = PushNotificationManager.shared
     @State private var settings = AppSettings.shared
+    @State private var isTestingFeishu = false
+    @State private var feishuTestFeedback: String? = nil
+    @State private var feishuTestSucceeded = false
 
     private var stallThresholdMinutes: Int {
         let m = pushManager.alertPreferences.stallMinutes
         return m > 0 ? m : 8
+    }
+
+    private var canControlFeishu: Bool {
+        pushManager.alertPreferences.feishuConfigured || settings.isDemoMode
     }
 
     var body: some View {
@@ -905,6 +912,132 @@ private struct NotificationAlertsSettingsView: View {
                     isOn: pushManager.alertPreferences.quotaAnomaly
                 )
             }
+
+            Section(
+                header: Text("飞书推送"),
+                footer: Text(
+                    canControlFeishu
+                        ? String(localized: "飞书推送规则由本机网关统一保存与执行，App 不做本地持久化，切换设备自动同步。")
+                        : String(localized: "当前网关尚未配置 FEISHU_WEBHOOK，在服务端 ~/.multigravity/.env 中配置后即可在此按分类开关。")
+                )
+            ) {
+                HStack {
+                    Text("网关 Webhook 状态")
+                    Spacer()
+                    if pushManager.alertPreferences.feishuConfigured {
+                        Label("已配置", systemImage: "checkmark.circle.fill")
+                            .font(.subheadline)
+                            .foregroundColor(.green)
+                    } else if settings.isDemoMode {
+                        Text("演示预览")
+                            .font(.subheadline)
+                            .foregroundColor(.secondary)
+                    } else {
+                        Label("未配置", systemImage: "exclamationmark.circle")
+                            .font(.subheadline)
+                            .foregroundColor(.orange)
+                    }
+                }
+
+                feishuToggleRow(
+                    title: String(localized: "启用飞书推送"),
+                    subtitle: String(localized: "总开关关闭后将暂停所有飞书 Webhook 推送"),
+                    key: "enabled",
+                    isOn: pushManager.alertPreferences.feishu.enabled
+                )
+                .disabled(!canControlFeishu)
+
+                if canControlFeishu && pushManager.alertPreferences.feishu.enabled {
+                    feishuToggleRow(
+                        title: String(localized: "系统与切号异常"),
+                        subtitle: String(localized: "外部切号、竞争 agy 进程、Cockpit 离线或自动切号"),
+                        key: "system_alert",
+                        isOn: pushManager.alertPreferences.feishu.systemAlert
+                    )
+                    feishuToggleRow(
+                        title: String(localized: "额度异常骤降"),
+                        subtitle: String(localized: "短时骤降或无活跃会话静默扣额"),
+                        key: "quota_anomaly",
+                        isOn: pushManager.alertPreferences.feishu.quotaAnomaly
+                    )
+                    feishuToggleRow(
+                        title: String(localized: "低额度与耗尽预警"),
+                        subtitle: String(localized: "任一额度池降至 20% 或 5% 以下"),
+                        key: "quota_low",
+                        isOn: pushManager.alertPreferences.feishu.quotaLow
+                    )
+                    feishuToggleRow(
+                        title: String(localized: "任务失败 / 异常终止"),
+                        subtitle: String(localized: "会话执行报错或异常中断时推送"),
+                        key: "task_failed",
+                        isOn: pushManager.alertPreferences.feishu.taskFailed
+                    )
+                    feishuToggleRow(
+                        title: String(localized: "长任务疑似卡死"),
+                        subtitle: String(localized: "连续 \(stallThresholdMinutes) 分钟无新输出或步骤推进"),
+                        key: "task_stall",
+                        isOn: pushManager.alertPreferences.feishu.taskStall
+                    )
+                    if pushManager.alertPreferences.isCacheMissLive {
+                        feishuToggleRow(
+                            title: String(localized: "缓存连续未命中"),
+                            subtitle: String(localized: "连续 3 步大上下文未命中缓存"),
+                            key: "cache_miss",
+                            isOn: pushManager.alertPreferences.feishu.cacheMiss
+                        )
+                    }
+                    feishuToggleRow(
+                        title: String(localized: "审批与 Agent 提问"),
+                        subtitle: String(localized: "需要确认命令、文件权限或回答提问时推送"),
+                        key: "approval",
+                        isOn: pushManager.alertPreferences.feishu.approval
+                    )
+                    feishuToggleRow(
+                        title: String(localized: "任务正常完成"),
+                        subtitle: String(localized: "任务正常结束时推送"),
+                        key: "task_completed",
+                        isOn: pushManager.alertPreferences.feishu.taskCompleted
+                    )
+                    feishuToggleRow(
+                        title: String(localized: "额度提前重置"),
+                        subtitle: String(localized: "检测到官方非周期提前回满额度时推送"),
+                        key: "quota_bonus_reset",
+                        isOn: pushManager.alertPreferences.feishu.quotaBonusReset
+                    )
+                }
+
+                if pushManager.alertPreferences.feishuConfigured && !settings.isDemoMode {
+                    Button {
+                        guard !isTestingFeishu else { return }
+                        UIImpactFeedbackGenerator(style: .light).impactOccurred()
+                        isTestingFeishu = true
+                        feishuTestFeedback = nil
+                        Task {
+                            let res = await pushManager.sendFeishuTest()
+                            isTestingFeishu = false
+                            feishuTestSucceeded = res.ok
+                            feishuTestFeedback = res.message
+                        }
+                    } label: {
+                        HStack {
+                            Text("发送飞书测试消息")
+                            Spacer()
+                            if isTestingFeishu {
+                                ProgressView()
+                            } else {
+                                Image(systemName: "paperplane")
+                            }
+                        }
+                    }
+                    .disabled(isTestingFeishu)
+
+                    if let feedback = feishuTestFeedback {
+                        Text(feedback)
+                            .font(.caption)
+                            .foregroundColor(feishuTestSucceeded ? .green : .red)
+                    }
+                }
+            }
         }
         .navigationTitle("提醒内容")
         .navigationBarTitleDisplayMode(.inline)
@@ -920,6 +1053,25 @@ private struct NotificationAlertsSettingsView: View {
                 UIImpactFeedbackGenerator(style: .light).impactOccurred()
                 Task {
                     await pushManager.updateAlertPreference(key: key, value: newValue)
+                }
+            }
+        )) {
+            VStack(alignment: .leading, spacing: 2) {
+                Text(title)
+                Text(subtitle)
+                    .font(.caption)
+                    .foregroundColor(.secondary)
+            }
+        }
+    }
+
+    private func feishuToggleRow(title: String, subtitle: String, key: String, isOn: Bool) -> some View {
+        Toggle(isOn: Binding(
+            get: { isOn },
+            set: { newValue in
+                UIImpactFeedbackGenerator(style: .light).impactOccurred()
+                Task {
+                    await pushManager.updateFeishuPreference(key: key, value: newValue)
                 }
             }
         )) {

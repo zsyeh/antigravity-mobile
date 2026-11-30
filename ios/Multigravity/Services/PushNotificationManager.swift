@@ -6,6 +6,99 @@ import Observation
 import UIKit
 import UserNotifications
 
+public struct GatewayFeishuAlertPreferences: Codable, Equatable, Sendable {
+    public var enabled: Bool
+    public var approval: Bool
+    public var taskCompleted: Bool
+    public var taskFailed: Bool
+    public var taskStall: Bool
+    public var cacheMiss: Bool
+    public var quotaLow: Bool
+    public var quotaBonusReset: Bool
+    public var quotaAnomaly: Bool
+    public var systemAlert: Bool
+
+    public static let defaultValue = GatewayFeishuAlertPreferences(
+        enabled: true,
+        approval: false,
+        taskCompleted: false,
+        taskFailed: true,
+        taskStall: true,
+        cacheMiss: true,
+        quotaLow: true,
+        quotaBonusReset: false,
+        quotaAnomaly: true,
+        systemAlert: true
+    )
+
+    public mutating func apply(key: String, value: Bool) {
+        switch key {
+        case "enabled": enabled = value
+        case "approval": approval = value
+        case "task_completed": taskCompleted = value
+        case "task_failed": taskFailed = value
+        case "task_stall": taskStall = value
+        case "cache_miss": cacheMiss = value
+        case "quota_low": quotaLow = value
+        case "quota_bonus_reset": quotaBonusReset = value
+        case "quota_anomaly": quotaAnomaly = value
+        case "system_alert": systemAlert = value
+        default: break
+        }
+    }
+
+    enum CodingKeys: String, CodingKey {
+        case enabled = "enabled"
+        case approval = "approval"
+        case taskCompleted = "task_completed"
+        case taskFailed = "task_failed"
+        case taskStall = "task_stall"
+        case cacheMiss = "cache_miss"
+        case quotaLow = "quota_low"
+        case quotaBonusReset = "quota_bonus_reset"
+        case quotaAnomaly = "quota_anomaly"
+        case systemAlert = "system_alert"
+    }
+
+    public init(
+        enabled: Bool = true,
+        approval: Bool = false,
+        taskCompleted: Bool = false,
+        taskFailed: Bool = true,
+        taskStall: Bool = true,
+        cacheMiss: Bool = true,
+        quotaLow: Bool = true,
+        quotaBonusReset: Bool = false,
+        quotaAnomaly: Bool = true,
+        systemAlert: Bool = true
+    ) {
+        self.enabled = enabled
+        self.approval = approval
+        self.taskCompleted = taskCompleted
+        self.taskFailed = taskFailed
+        self.taskStall = taskStall
+        self.cacheMiss = cacheMiss
+        self.quotaLow = quotaLow
+        self.quotaBonusReset = quotaBonusReset
+        self.quotaAnomaly = quotaAnomaly
+        self.systemAlert = systemAlert
+    }
+
+    public init(from decoder: Decoder) throws {
+        let c = try decoder.container(keyedBy: CodingKeys.self)
+        self.enabled = try c.decodeIfPresent(Bool.self, forKey: .enabled) ?? true
+        self.approval = try c.decodeIfPresent(Bool.self, forKey: .approval) ?? false
+        self.taskCompleted = try c.decodeIfPresent(Bool.self, forKey: .taskCompleted) ?? false
+        self.taskFailed = try c.decodeIfPresent(Bool.self, forKey: .taskFailed) ?? true
+        self.taskStall = try c.decodeIfPresent(Bool.self, forKey: .taskStall) ?? true
+        self.cacheMiss = try c.decodeIfPresent(Bool.self, forKey: .cacheMiss) ?? true
+        self.quotaLow = try c.decodeIfPresent(Bool.self, forKey: .quotaLow) ?? true
+        self.quotaBonusReset = try c.decodeIfPresent(Bool.self, forKey: .quotaBonusReset) ?? false
+        self.quotaAnomaly = try c.decodeIfPresent(Bool.self, forKey: .quotaAnomaly) ?? true
+        self.systemAlert = try c.decodeIfPresent(Bool.self, forKey: .systemAlert) ?? true
+    }
+}
+
 public struct GatewayAlertPreferences: Codable, Equatable, Sendable {
     public var taskCompletion: Bool
     public var taskStall: Bool
@@ -15,6 +108,8 @@ public struct GatewayAlertPreferences: Codable, Equatable, Sendable {
     public var quotaBonusReset: Bool
     public var quotaAnomaly: Bool
     public var stallMinutes: Int
+    public var feishuConfigured: Bool
+    public var feishu: GatewayFeishuAlertPreferences
 
     public static let defaultValue = GatewayAlertPreferences(
         taskCompletion: true,
@@ -24,7 +119,9 @@ public struct GatewayAlertPreferences: Codable, Equatable, Sendable {
         quotaLow: true,
         quotaBonusReset: true,
         quotaAnomaly: true,
-        stallMinutes: 8
+        stallMinutes: 8,
+        feishuConfigured: false,
+        feishu: .defaultValue
     )
 
     public var isCacheMissLive: Bool {
@@ -64,6 +161,8 @@ public struct GatewayAlertPreferences: Codable, Equatable, Sendable {
         case quotaBonusReset = "quota_bonus_reset"
         case quotaAnomaly = "quota_anomaly"
         case stallMinutes = "stall_minutes"
+        case feishuConfigured = "feishu_configured"
+        case feishu = "feishu"
     }
 
     public init(
@@ -74,7 +173,9 @@ public struct GatewayAlertPreferences: Codable, Equatable, Sendable {
         quotaLow: Bool,
         quotaBonusReset: Bool,
         quotaAnomaly: Bool,
-        stallMinutes: Int = 8
+        stallMinutes: Int = 8,
+        feishuConfigured: Bool = false,
+        feishu: GatewayFeishuAlertPreferences = .defaultValue
     ) {
         self.taskCompletion = taskCompletion
         self.taskStall = taskStall
@@ -84,6 +185,8 @@ public struct GatewayAlertPreferences: Codable, Equatable, Sendable {
         self.quotaBonusReset = quotaBonusReset
         self.quotaAnomaly = quotaAnomaly
         self.stallMinutes = stallMinutes
+        self.feishuConfigured = feishuConfigured
+        self.feishu = feishu
     }
 
     public init(from decoder: Decoder) throws {
@@ -96,6 +199,8 @@ public struct GatewayAlertPreferences: Codable, Equatable, Sendable {
         self.quotaBonusReset = try c.decodeIfPresent(Bool.self, forKey: .quotaBonusReset) ?? true
         self.quotaAnomaly = try c.decodeIfPresent(Bool.self, forKey: .quotaAnomaly) ?? true
         self.stallMinutes = try c.decodeIfPresent(Int.self, forKey: .stallMinutes) ?? 8
+        self.feishuConfigured = try c.decodeIfPresent(Bool.self, forKey: .feishuConfigured) ?? false
+        self.feishu = try c.decodeIfPresent(GatewayFeishuAlertPreferences.self, forKey: .feishu) ?? .defaultValue
     }
 }
 
@@ -814,6 +919,72 @@ public final class PushNotificationManager: NSObject {
         } catch {
             self.alertPreferences = previous
             self.alertPreferencesSyncError = String(localized: "同步失败，请检查网关连接")
+        }
+    }
+
+    public func updateFeishuPreference(key: String, value: Bool) async {
+        let previous = self.alertPreferences
+        var optimistic = previous
+        optimistic.feishu.apply(key: key, value: value)
+        self.alertPreferences = optimistic
+        self.alertPreferencesSyncError = nil
+
+        let settings = AppSettings.shared
+        guard settings.isPaired, !settings.isDemoMode, let baseURL = settings.serverURL else { return }
+
+        guard let data = try? JSONSerialization.data(withJSONObject: ["feishu": [key: value]]) else { return }
+        var request = URLRequest(url: baseURL.appendingPathComponent("api/v1/push/preferences"))
+        request.httpMethod = "POST"
+        request.timeoutInterval = 8.0
+        request.setValue("application/json", forHTTPHeaderField: "Content-Type")
+        if let authTok = KeychainHelper.shared.read(key: .deviceToken) ?? settings.deviceToken, !authTok.isEmpty {
+            request.setValue("Bearer \(authTok)", forHTTPHeaderField: "Authorization")
+            request.setValue(authTok, forHTTPHeaderField: "x-device-token")
+        }
+        request.httpBody = data
+
+        do {
+            let (respData, response) = try await NetworkTransport.shared.send(request: request)
+            if let httpResp = response as? HTTPURLResponse, (200...299).contains(httpResp.statusCode) {
+                if let decoded = try? JSONDecoder().decode(GatewayAlertPreferences.self, from: respData) {
+                    self.alertPreferences = decoded
+                }
+            } else {
+                self.alertPreferences = previous
+                self.alertPreferencesSyncError = String(localized: "飞书开关同步失败，请稍后重试")
+            }
+        } catch {
+            self.alertPreferences = previous
+            self.alertPreferencesSyncError = String(localized: "飞书开关同步失败，请检查网关连接")
+        }
+    }
+
+    public func sendFeishuTest() async -> (ok: Bool, message: String) {
+        let settings = AppSettings.shared
+        guard settings.isPaired, !settings.isDemoMode, let baseURL = settings.serverURL else {
+            return (false, String(localized: "请先配对网关"))
+        }
+
+        var request = URLRequest(url: baseURL.appendingPathComponent("api/v1/push/feishu/test"))
+        request.httpMethod = "POST"
+        request.timeoutInterval = 12.0
+        if let authTok = KeychainHelper.shared.read(key: .deviceToken) ?? settings.deviceToken, !authTok.isEmpty {
+            request.setValue("Bearer \(authTok)", forHTTPHeaderField: "Authorization")
+            request.setValue(authTok, forHTTPHeaderField: "x-device-token")
+        }
+
+        do {
+            let (respData, response) = try await NetworkTransport.shared.send(request: request)
+            if let httpResp = response as? HTTPURLResponse, (200...299).contains(httpResp.statusCode) {
+                return (true, String(localized: "飞书测试消息已发送"))
+            }
+            if let obj = try? JSONSerialization.jsonObject(with: respData) as? [String: Any],
+               let errMsg = obj["error"] as? String, !errMsg.isEmpty {
+                return (false, errMsg)
+            }
+            return (false, String(localized: "飞书测试推送失败"))
+        } catch {
+            return (false, String(localized: "发送失败，请检查网关连接"))
         }
     }
 

@@ -489,6 +489,30 @@ function initApp() {
     "quota_bonus_reset",
     "quota_anomaly",
   ];
+  const feishuKeys = [
+    "enabled",
+    "system_alert",
+    "quota_anomaly",
+    "quota_low",
+    "task_failed",
+    "task_stall",
+    "cache_miss",
+    "approval",
+    "task_completed",
+    "quota_bonus_reset",
+  ];
+  const defaultFeishuPrefs = {
+    enabled: true,
+    approval: false,
+    task_completed: false,
+    task_failed: true,
+    task_stall: true,
+    cache_miss: true,
+    quota_low: true,
+    quota_bonus_reset: false,
+    quota_anomaly: true,
+    system_alert: true,
+  };
   let currentAlertPrefs = {
     task_completion: true,
     task_stall: true,
@@ -498,6 +522,8 @@ function initApp() {
     quota_bonus_reset: true,
     quota_anomaly: true,
     stall_minutes: 8,
+    feishu_configured: false,
+    feishu: { ...defaultFeishuPrefs },
   };
 
   const syncAlertPrefsUI = (errorText = "") => {
@@ -529,8 +555,8 @@ function initApp() {
       }
     }
     const stallDesc = document.getElementById("settings-alert-stall-desc");
+    const mins = Number(currentAlertPrefs.stall_minutes) > 0 ? Number(currentAlertPrefs.stall_minutes) : 8;
     if (stallDesc) {
-      const mins = Number(currentAlertPrefs.stall_minutes) > 0 ? Number(currentAlertPrefs.stall_minutes) : 8;
       stallDesc.textContent =
         lang === "en"
           ? `Notify after ${mins} min with no new output or step progress`
@@ -557,6 +583,66 @@ function initApp() {
             ? "設定はローカルゲートウェイへ即時同期され、全端末に反映されます。"
             : "开关实时同步至本机网关并跨设备生效。");
     }
+
+    // Feishu webhook settings (stateless mirror of gateway /api/v1/push/preferences)
+    const feishuCfg = Boolean(currentAlertPrefs.feishu_configured);
+    const feishuPrefs = { ...defaultFeishuPrefs, ...(currentAlertPrefs.feishu || {}) };
+    const feishuStatusEl = document.getElementById("settings-feishu-status");
+    if (feishuStatusEl) {
+      feishuStatusEl.textContent = feishuCfg
+        ? (lang === "en" ? "Configured" : lang === "ja" ? "設定済み" : "已配置")
+        : (lang === "en" ? "Not Configured" : lang === "ja" ? "未設定" : "未配置");
+      feishuStatusEl.style.color = feishuCfg ? "var(--success, #34c759)" : "var(--warning, #ff9500)";
+    }
+    const feishuEnabledInput = document.getElementById("settings-feishu-enabled");
+    if (feishuEnabledInput) {
+      feishuEnabledInput.disabled = !feishuCfg;
+      feishuEnabledInput.checked = Boolean(feishuPrefs.enabled);
+    }
+    for (const k of feishuKeys) {
+      const el = document.querySelector(`#settings-sub-alerts input[data-feishu-key="${k}"]`);
+      if (el) {
+        el.checked = Boolean(feishuPrefs[k]);
+        if (k !== "enabled") {
+          el.disabled = !feishuCfg || !feishuPrefs.enabled;
+        }
+      }
+    }
+    const feishuCatsEl = document.getElementById("settings-feishu-categories");
+    if (feishuCatsEl) {
+      feishuCatsEl.classList.toggle("hidden", !feishuCfg || !feishuPrefs.enabled);
+    }
+    const feishuCacheRow = document.getElementById("settings-feishu-cache-miss-row");
+    if (feishuCacheRow) {
+      feishuCacheRow.classList.toggle("hidden", !isCacheMissLive);
+    }
+    const feishuStallDesc = document.getElementById("settings-feishu-stall-desc");
+    if (feishuStallDesc) {
+      feishuStallDesc.textContent =
+        lang === "en"
+          ? `After ${mins} min with no new output or step progress`
+          : lang === "ja"
+            ? `${mins} 分間新しい出力や進行がない場合`
+            : `连续 ${mins} 分钟无新输出或步骤推进`;
+    }
+    const feishuTestGroup = document.getElementById("settings-feishu-test-group");
+    if (feishuTestGroup) {
+      feishuTestGroup.classList.toggle("hidden", !feishuCfg);
+    }
+    const feishuFooter = document.getElementById("settings-feishu-footer");
+    if (feishuFooter) {
+      feishuFooter.textContent = feishuCfg
+        ? (lang === "en"
+          ? "Feishu rules are stored solely on your gateway and stay in sync across devices."
+          : lang === "ja"
+            ? "Feishu ルールはゲートウェイに保存され、全端末間で自動同期されます。"
+            : "飞书推送规则由本机网关统一保存与执行，客户端不做本地持久化。")
+        : (lang === "en"
+          ? "Configure FEISHU_WEBHOOK in ~/.multigravity/.env on the gateway to enable Feishu alerts."
+          : lang === "ja"
+            ? "ゲートウェイの ~/.multigravity/.env に FEISHU_WEBHOOK を設定すると利用できます。"
+            : "当前网关尚未配置 FEISHU_WEBHOOK，在服务端 ~/.multigravity/.env 中配置后即可在此按分类开关。");
+    }
   };
 
   window.PushAlertPrefs = {
@@ -566,14 +652,18 @@ function initApp() {
         if (resp && resp.ok) {
           const data = await resp.json();
           if (data && typeof data === "object") {
-            currentAlertPrefs = { ...currentAlertPrefs, ...data };
+            currentAlertPrefs = {
+              ...currentAlertPrefs,
+              ...data,
+              feishu: { ...defaultFeishuPrefs, ...(data.feishu || {}) },
+            };
           }
         }
       } catch (_) {}
       syncAlertPrefsUI();
     },
     async update(key, value) {
-      const prev = { ...currentAlertPrefs };
+      const prev = { ...currentAlertPrefs, feishu: { ...(currentAlertPrefs.feishu || defaultFeishuPrefs) } };
       currentAlertPrefs[key] = Boolean(value);
       syncAlertPrefsUI();
       try {
@@ -595,12 +685,74 @@ function initApp() {
         }
         const data = await resp.json();
         if (data && typeof data === "object") {
-          currentAlertPrefs = { ...currentAlertPrefs, ...data };
+          currentAlertPrefs = {
+            ...currentAlertPrefs,
+            ...data,
+            feishu: { ...defaultFeishuPrefs, ...(data.feishu || {}) },
+          };
         }
         syncAlertPrefsUI();
       } catch (_) {
         currentAlertPrefs = prev;
         syncAlertPrefsUI(typeof t === "function" ? t("同步失败，请检查网关连接") : "同步失败，请检查网关连接");
+      }
+    },
+    async updateFeishu(key, value) {
+      const prev = { ...currentAlertPrefs, feishu: { ...(currentAlertPrefs.feishu || defaultFeishuPrefs) } };
+      currentAlertPrefs.feishu = { ...(currentAlertPrefs.feishu || defaultFeishuPrefs), [key]: Boolean(value) };
+      syncAlertPrefsUI();
+      try {
+        const resp = await fetch("/api/v1/push/preferences", {
+          method: "POST",
+          headers: { "Content-Type": "application/json" },
+          body: JSON.stringify({ feishu: { [key]: Boolean(value) } }),
+        });
+        if (!resp || !resp.ok) {
+          currentAlertPrefs = prev;
+          syncAlertPrefsUI("飞书开关同步失败，请检查网关连接");
+          return;
+        }
+        const data = await resp.json();
+        if (data && typeof data === "object") {
+          currentAlertPrefs = {
+            ...currentAlertPrefs,
+            ...data,
+            feishu: { ...defaultFeishuPrefs, ...(data.feishu || {}) },
+          };
+        }
+        syncAlertPrefsUI();
+      } catch (_) {
+        currentAlertPrefs = prev;
+        syncAlertPrefsUI("飞书开关同步失败，请检查网关连接");
+      }
+    },
+    async sendFeishuTest() {
+      const btn = document.getElementById("settings-feishu-test-btn");
+      const statusEl = document.getElementById("settings-feishu-test-status");
+      if (btn) btn.disabled = true;
+      if (statusEl) {
+        statusEl.textContent = "发送中...";
+        statusEl.style.color = "var(--text-muted)";
+      }
+      try {
+        const resp = await fetch("/api/v1/push/feishu/test", { method: "POST" });
+        const data = await resp.json().catch(() => ({}));
+        if (resp && resp.ok) {
+          if (statusEl) {
+            statusEl.textContent = "已发送";
+            statusEl.style.color = "var(--success, #34c759)";
+          }
+        } else if (statusEl) {
+          statusEl.textContent = data.error || "发送失败";
+          statusEl.style.color = "var(--danger, #ff3b30)";
+        }
+      } catch (_) {
+        if (statusEl) {
+          statusEl.textContent = "网络异常";
+          statusEl.style.color = "var(--danger, #ff3b30)";
+        }
+      } finally {
+        if (btn) btn.disabled = false;
       }
     },
   };
@@ -610,6 +762,15 @@ function initApp() {
       const key = e.target.getAttribute("data-alert-key");
       if (key) window.PushAlertPrefs.update(key, e.target.checked);
     });
+  });
+  document.querySelectorAll("#settings-sub-alerts input[data-feishu-key]").forEach((input) => {
+    input.addEventListener("change", (e) => {
+      const key = e.target.getAttribute("data-feishu-key");
+      if (key) window.PushAlertPrefs.updateFeishu(key, e.target.checked);
+    });
+  });
+  document.getElementById("settings-feishu-test-btn")?.addEventListener("click", () => {
+    window.PushAlertPrefs.sendFeishuTest();
   });
   syncAlertPrefsUI();
   window.PushAlertPrefs.refresh();

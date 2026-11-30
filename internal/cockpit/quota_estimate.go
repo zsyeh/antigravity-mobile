@@ -43,13 +43,14 @@ type poolUsageDiskState struct {
 }
 
 type bucketCalibrationEntry struct {
-	LastResetMs          int64   `json:"last_reset_ms,omitempty"`
-	LastFraction         float64 `json:"last_fraction"`
-	ObservedFromStart    bool    `json:"observed_from_start,omitempty"`
-	FullStartResetMs     int64   `json:"full_start_reset_ms,omitempty"`
-	CalibratedTotalToks  int64   `json:"calibrated_total_tokens,omitempty"`
-	CalibratedAtMs       int64   `json:"calibrated_at_ms,omitempty"`
-	CalibratedSampleCnt  int     `json:"calibrated_sample_count,omitempty"`
+	LastResetMs           int64   `json:"last_reset_ms,omitempty"`
+	LastFraction          float64 `json:"last_fraction"`
+	LastMetricUpdatedAtMs int64   `json:"last_metric_updated_at_ms,omitempty"`
+	ObservedFromStart     bool    `json:"observed_from_start,omitempty"`
+	FullStartResetMs      int64   `json:"full_start_reset_ms,omitempty"`
+	CalibratedTotalToks   int64   `json:"calibrated_total_tokens,omitempty"`
+	CalibratedAtMs        int64   `json:"calibrated_at_ms,omitempty"`
+	CalibratedSampleCnt   int     `json:"calibrated_sample_count,omitempty"`
 }
 
 type quotaCalibrationDiskState struct {
@@ -416,9 +417,10 @@ func ApplyQuotaTokenEstimates(resp *CockpitQuotaResponse, now time.Time) {
 
 		calKey := acctKey + "|" + sp.key
 		prev, hasPrev := quotaCalEntries[calKey]
+		staleSnapshot := acc.UpdatedAt > 0 && hasPrev && prev.LastMetricUpdatedAtMs > 0 && acc.UpdatedAt < prev.LastMetricUpdatedAtMs
 
-		resetShifted := hasReset && hasPrev && prev.LastResetMs > 0 && (resetMs-prev.LastResetMs) > int64(10*time.Minute/time.Millisecond)
-		jumpedUp := hasPrev && (frac-prev.LastFraction) >= 0.04
+		resetShifted := !staleSnapshot && hasReset && hasPrev && prev.LastResetMs > 0 && (resetMs-prev.LastResetMs) > int64(10*time.Minute/time.Millisecond)
+		jumpedUp := !staleSnapshot && hasPrev && (frac-prev.LastFraction) >= 0.04
 		isNewCycle := resetShifted || jumpedUp
 
 		prevSameFullCycle := !isNewCycle && prev.ObservedFromStart &&
@@ -431,24 +433,33 @@ func ApplyQuotaTokenEstimates(resp *CockpitQuotaResponse, now time.Time) {
 
 		var cycleUsed int64
 		for _, ev := range events {
-			if ev.Pool == sp.pool && ev.TS >= cycleStartMs && ev.TS <= nowMs+60000 {
-				cycleUsed += ev.Tokens
+			if ev.Pool != sp.pool || ev.TS < cycleStartMs || ev.TS > nowMs+60000 {
+				continue
 			}
+			if ev.AccountEmail != "" && acctKey != "" && acctKey != "current" && !strings.EqualFold(ev.AccountEmail, acctKey) {
+				continue
+			}
+			cycleUsed += ev.Tokens
 		}
 		cp.EstCycleUsedTokens = cycleUsed
 
 		nextEntry := prev
-		nextEntry.LastFraction = frac
-		if hasReset {
-			nextEntry.LastResetMs = resetMs
-		}
-		nextEntry.ObservedFromStart = observedFromStart
-		if observedFromStart && hasReset {
-			nextEntry.FullStartResetMs = resetMs
+		if !staleSnapshot {
+			nextEntry.LastFraction = frac
+			if hasReset {
+				nextEntry.LastResetMs = resetMs
+			}
+			if acc.UpdatedAt > nextEntry.LastMetricUpdatedAtMs {
+				nextEntry.LastMetricUpdatedAtMs = acc.UpdatedAt
+			}
+			nextEntry.ObservedFromStart = observedFromStart
+			if observedFromStart && hasReset {
+				nextEntry.FullStartResetMs = resetMs
+			}
 		}
 
 		usedFrac := 1.0 - frac
-		if hasFullCoverage && usedFrac >= quotaMinUsedFracForCal && cycleUsed > 0 {
+		if !staleSnapshot && hasFullCoverage && usedFrac >= quotaMinUsedFracForCal && cycleUsed > 0 {
 			estTotal := int64(math.Round(float64(cycleUsed) / usedFrac))
 			if estTotal > 0 {
 				// Blend gently with prior calibration if available to dampen single-step jitter.

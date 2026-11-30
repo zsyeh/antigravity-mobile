@@ -247,6 +247,122 @@ func findLinuxAntigravityPIDs() []int {
 	return parseLinuxAntigravityPIDs(string(out), os.Getpid())
 }
 
+// CompetingAgyProcess describes an interactive / non-daemon agy CLI process running outside
+// antigravity-cli-daemon that shares ~/.gemini/antigravity/antigravity-oauth-token and can
+// silently overwrite the active OAuth token when it refreshes every ~55 minutes.
+type CompetingAgyProcess struct {
+	PID     int    `json:"pid"`
+	Command string `json:"command"`
+}
+
+func parseCompetingAgyProcesses(psOutput string, selfPID int) []CompetingAgyProcess {
+	var out []CompetingAgyProcess
+	seen := make(map[int]bool)
+	for _, rawLine := range strings.Split(psOutput, "\n") {
+		line := strings.TrimSpace(rawLine)
+		if line == "" || inspector.ShouldExcludeProcessCmdline(line) {
+			continue
+		}
+		fields := strings.Fields(line)
+		if len(fields) < 2 {
+			continue
+		}
+		pid, err := strconv.Atoi(fields[0])
+		if err != nil || pid <= 0 || pid == selfPID || seen[pid] {
+			continue
+		}
+		cmd := strings.TrimSpace(strings.TrimPrefix(line, fields[0]))
+		base := strings.ToLower(inspector.ExtractCmdExecutableBase(line))
+		if !inspector.IsAntigravityProcessBase(base) {
+			continue
+		}
+		// Skip the managed daemon (`agy ... remote-control serve` / `--csrf_token` / language_server).
+		if isDaemon, _ := inspector.ClassifyLanguageServerCmdline(line); isDaemon {
+			continue
+		}
+		// Skip desktop GUI binaries; only interactive CLI binaries share file-based token refreshes.
+		if strings.HasPrefix(base, "language_server") || base == "antigravity" || base == "antigravity-ide" {
+			continue
+		}
+		// Skip short-lived informational CLI invocations (version/help/status/login).
+		lowerCmd := strings.ToLower(cmd)
+		if strings.Contains(lowerCmd, "--version") || strings.Contains(lowerCmd, "--help") ||
+			strings.Contains(lowerCmd, " remote-control ") {
+			continue
+		}
+		seen[pid] = true
+		out = append(out, CompetingAgyProcess{PID: pid, Command: cmd})
+	}
+	return out
+}
+
+// DetectCompetingAgyProcesses finds resident interactive `agy` / `antigravity-cli` processes
+// owned by the current user that share the file-based OAuth token store and may hijack the
+// active account on background token refresh.
+func DetectCompetingAgyProcesses() []CompetingAgyProcess {
+	if runtime.GOOS == "windows" {
+		return nil
+	}
+	var out []byte
+	var err error
+	if uid := os.Getuid(); uid >= 0 {
+		out, err = runCmdTimeout(3*time.Second, "ps", "-u", strconv.Itoa(uid), "-o", "pid=,command=")
+	}
+	if err != nil || len(out) == 0 {
+		out, err = runCmdTimeout(3*time.Second, "ps", "-eo", "pid=,command=")
+		if err != nil {
+			return nil
+		}
+	}
+	return parseCompetingAgyProcesses(string(out), os.Getpid())
+}
+
+// FormatCompetingAgyProcesses summarizes competing PIDs for logs and alerts.
+func FormatCompetingAgyProcesses(procs []CompetingAgyProcess) string {
+	if len(procs) == 0 {
+		return ""
+	}
+	parts := make([]string, 0, len(procs))
+	for _, p := range procs {
+		cmd := strings.TrimSpace(p.Command)
+		if len(cmd) > 64 {
+			cmd = cmd[:61] + "..."
+		}
+		parts = append(parts, fmt.Sprintf("PID %d (%s)", p.PID, cmd))
+	}
+	return strings.Join(parts, "; ")
+}
+
+var (
+	competingProcCbMu sync.RWMutex
+	competingProcCb   func(source string, procs []CompetingAgyProcess)
+)
+
+// SetCompetingProcessCallback registers a hook invoked when resident interactive agy processes
+// sharing the file-based OAuth token store are detected during switch or audit.
+func SetCompetingProcessCallback(fn func(source string, procs []CompetingAgyProcess)) {
+	competingProcCbMu.Lock()
+	competingProcCb = fn
+	competingProcCbMu.Unlock()
+}
+
+func warnCompetingAgyProcesses(source string) {
+	procs := DetectCompetingAgyProcesses()
+	if len(procs) == 0 {
+		return
+	}
+	slog.Warn("[Cockpit] ⚠️ Detected resident interactive agy process(es) sharing antigravity-oauth-token; their ~55m token refresh may silently overwrite the active account",
+		"source", source,
+		"processes", FormatCompetingAgyProcesses(procs),
+	)
+	competingProcCbMu.RLock()
+	cb := competingProcCb
+	competingProcCbMu.RUnlock()
+	if cb != nil {
+		go cb(source, procs)
+	}
+}
+
 const (
 	antigravityAppName          = "Antigravity"
 	antigravityIDEAppName       = "Antigravity IDE"

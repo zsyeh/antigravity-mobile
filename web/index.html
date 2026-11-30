@@ -790,6 +790,95 @@
               </label>
             </div>
             <div id="settings-alerts-footer" class="settings-note" style="margin: 6px 4px 14px;">开关实时同步至本机网关并跨设备生效。</div>
+            <div class="quota-section-header" style="margin: 6px 4px 6px;">飞书推送</div>
+            <div class="ios-grouped-section compact-subpanel">
+              <div class="ios-cell between compact-subcell-page">
+                <div class="compact-subtext">
+                  <span class="cell-label">网关 Webhook 状态</span>
+                  <span class="compact-subdesc">由本机网关 ~/.multigravity/.env 配置</span>
+                </div>
+                <span id="settings-feishu-status" class="cell-value" style="font-size: 13px; color: var(--text-muted);">未配置</span>
+              </div>
+              <label class="ios-cell between compact-subcell-page" for="settings-feishu-enabled" style="cursor: pointer;">
+                <div class="compact-subtext">
+                  <span class="cell-label">启用飞书推送</span>
+                  <span class="compact-subdesc">总开关关闭后将暂停所有飞书 Webhook 推送</span>
+                </div>
+                <input type="checkbox" id="settings-feishu-enabled" data-feishu-key="enabled" class="ios-switch-input" checked />
+              </label>
+            </div>
+            <div id="settings-feishu-categories" class="ios-grouped-section compact-subpanel" style="margin-top: 8px;">
+              <label class="ios-cell between compact-subcell-page" for="settings-feishu-system-alert" style="cursor: pointer;">
+                <div class="compact-subtext">
+                  <span class="cell-label">系统与切号异常</span>
+                  <span class="compact-subdesc">外部切号、竞争 agy 进程、Cockpit 离线或自动切号</span>
+                </div>
+                <input type="checkbox" id="settings-feishu-system-alert" data-feishu-key="system_alert" class="ios-switch-input" checked />
+              </label>
+              <label class="ios-cell between compact-subcell-page" for="settings-feishu-quota-anomaly" style="cursor: pointer;">
+                <div class="compact-subtext">
+                  <span class="cell-label">额度异常骤降</span>
+                  <span class="compact-subdesc">短时骤降或无活跃会话静默扣额</span>
+                </div>
+                <input type="checkbox" id="settings-feishu-quota-anomaly" data-feishu-key="quota_anomaly" class="ios-switch-input" checked />
+              </label>
+              <label class="ios-cell between compact-subcell-page" for="settings-feishu-quota-low" style="cursor: pointer;">
+                <div class="compact-subtext">
+                  <span class="cell-label">低额度与耗尽预警</span>
+                  <span class="compact-subdesc">任一额度池降至 20% 或 5% 以下</span>
+                </div>
+                <input type="checkbox" id="settings-feishu-quota-low" data-feishu-key="quota_low" class="ios-switch-input" checked />
+              </label>
+              <label class="ios-cell between compact-subcell-page" for="settings-feishu-task-failed" style="cursor: pointer;">
+                <div class="compact-subtext">
+                  <span class="cell-label">任务失败 / 异常终止</span>
+                  <span class="compact-subdesc">会话执行报错或异常中断时推送</span>
+                </div>
+                <input type="checkbox" id="settings-feishu-task-failed" data-feishu-key="task_failed" class="ios-switch-input" checked />
+              </label>
+              <label class="ios-cell between compact-subcell-page" for="settings-feishu-task-stall" style="cursor: pointer;">
+                <div class="compact-subtext">
+                  <span class="cell-label">长任务疑似卡死</span>
+                  <span id="settings-feishu-stall-desc" class="compact-subdesc">连续 8 分钟无新输出或步骤推进</span>
+                </div>
+                <input type="checkbox" id="settings-feishu-task-stall" data-feishu-key="task_stall" class="ios-switch-input" checked />
+              </label>
+              <label id="settings-feishu-cache-miss-row" class="ios-cell between compact-subcell-page hidden" for="settings-feishu-cache-miss" style="cursor: pointer;">
+                <div class="compact-subtext">
+                  <span class="cell-label">缓存连续未命中</span>
+                  <span class="compact-subdesc">连续 3 步大上下文未命中缓存</span>
+                </div>
+                <input type="checkbox" id="settings-feishu-cache-miss" data-feishu-key="cache_miss" class="ios-switch-input" checked />
+              </label>
+              <label class="ios-cell between compact-subcell-page" for="settings-feishu-approval" style="cursor: pointer;">
+                <div class="compact-subtext">
+                  <span class="cell-label">审批与 Agent 提问</span>
+                  <span class="compact-subdesc">需要确认命令、文件权限或回答提问时推送</span>
+                </div>
+                <input type="checkbox" id="settings-feishu-approval" data-feishu-key="approval" class="ios-switch-input" />
+              </label>
+              <label class="ios-cell between compact-subcell-page" for="settings-feishu-task-completed" style="cursor: pointer;">
+                <div class="compact-subtext">
+                  <span class="cell-label">任务正常完成</span>
+                  <span class="compact-subdesc">任务正常结束时推送</span>
+                </div>
+                <input type="checkbox" id="settings-feishu-task-completed" data-feishu-key="task_completed" class="ios-switch-input" />
+              </label>
+              <label class="ios-cell between compact-subcell-page" for="settings-feishu-quota-bonus-reset" style="cursor: pointer;">
+                <div class="compact-subtext">
+                  <span class="cell-label">额度提前重置</span>
+                  <span class="compact-subdesc">检测到官方非周期提前回满额度时推送</span>
+                </div>
+                <input type="checkbox" id="settings-feishu-quota-bonus-reset" data-feishu-key="quota_bonus_reset" class="ios-switch-input" />
+              </label>
+            </div>
+            <div id="settings-feishu-test-group" class="ios-grouped-section compact-subpanel hidden" style="margin-top: 8px;">
+              <button type="button" id="settings-feishu-test-btn" class="ios-cell between compact-subcell-page" style="width: 100%; background: transparent; border: none; color: var(--accent); cursor: pointer; text-align: left;">
+                <span class="cell-label" style="color: var(--accent);">发送飞书测试消息</span>
+                <span id="settings-feishu-test-status" class="cell-value" style="font-size: 13px; color: var(--text-muted);">测试</span>
+              </button>
+            </div>
+            <div id="settings-feishu-footer" class="settings-note" style="margin: 6px 4px 14px;">飞书推送规则由本机网关统一保存与执行，客户端不做本地持久化。</div>
           </div>
           <div id="settings-sub-ai-assist" class="hidden">
             <div id="ai-assist-translation-section">

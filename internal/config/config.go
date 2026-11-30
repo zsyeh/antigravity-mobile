@@ -34,6 +34,12 @@ type NotificationConfig struct {
 	FCMServerKey   string // Legacy FCM Server Key
 	FCMDeviceToken string // Android device registration token
 	FCMEndpoint    string // Custom FCM endpoint (defaults to https://fcm.googleapis.com/fcm/send)
+
+	// Feishu (飞书自定义机器人 Webhook) fields
+	FeishuEnabled bool
+	FeishuWebhook string
+	FeishuSecret  string
+	FeishuProxy   string
 }
 
 // GetDataDir returns the active configuration and data directory (~/.multigravity or MULTIGRAVITY_DATA_DIR).
@@ -187,6 +193,21 @@ func GetNotificationConfig() NotificationConfig {
 
 	pushRedact := envBoolAny("MGY_PUSH_REDACT", "PUSH_REDACT", "APNS_REDACT")
 
+	feishuWebhook := strings.TrimSpace(os.Getenv("FEISHU_WEBHOOK"))
+	if feishuWebhook == "" {
+		feishuWebhook = strings.TrimSpace(os.Getenv("FEISHU_WEBHOOK_URL"))
+	}
+	feishuSecret := strings.TrimSpace(os.Getenv("FEISHU_SECRET"))
+	feishuProxy := strings.TrimSpace(os.Getenv("FEISHU_PROXY"))
+	feishuEnabled := feishuWebhook != ""
+	if v := strings.TrimSpace(os.Getenv("FEISHU_ENABLED")); v != "" {
+		vLower := strings.ToLower(v)
+		feishuEnabled = feishuWebhook != "" && (vLower == "1" || vLower == "true" || vLower == "yes" || vLower == "on")
+	} else if v := strings.TrimSpace(os.Getenv("FEISHU_ENABLE")); v != "" {
+		vLower := strings.ToLower(v)
+		feishuEnabled = feishuWebhook != "" && (vLower == "1" || vLower == "true" || vLower == "yes" || vLower == "on")
+	}
+
 	return NotificationConfig{
 		Enabled:                 enabled,
 		IconURL:                 icon,
@@ -202,6 +223,10 @@ func GetNotificationConfig() NotificationConfig {
 		FCMServerKey:            fcmServerKey,
 		FCMDeviceToken:          fcmDeviceToken,
 		FCMEndpoint:             fcmEndpoint,
+		FeishuEnabled:           feishuEnabled,
+		FeishuWebhook:           feishuWebhook,
+		FeishuSecret:            feishuSecret,
+		FeishuProxy:             feishuProxy,
 	}
 }
 

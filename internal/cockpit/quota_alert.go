@@ -398,8 +398,14 @@ func (a *quotaAlerter) Observe(q *CockpitQuotaResponse, liveEmail string) {
 
 	a.mu.Lock()
 
-	// 同一账号且快照未更新时跳过，避免重复入样或重复评估
-	if accIdent == a.lastAccount && acc.UpdatedAt > 0 && acc.UpdatedAt == a.lastSeenAt {
+	// 当实时 Language Server 偶发不可达（liveEmail == ""）而回退到 Cockpit 本地状态文件时，
+	// 若回退账号与此前已确认的活跃账号不同，跳过本轮评估，避免反复切账号重置采样或误报掉额/提前重置。
+	if strings.TrimSpace(liveEmail) == "" && q != nil && q.CurrentAccountFallback && a.lastAccount != "" && accIdent != a.lastAccount {
+		a.mu.Unlock()
+		return
+	}
+	// 同一账号且快照未更新或更旧时跳过，避免陈旧缓存覆盖实时快照引发误报
+	if accIdent == a.lastAccount && acc.UpdatedAt > 0 && a.lastSeenAt > 0 && acc.UpdatedAt <= a.lastSeenAt {
 		a.mu.Unlock()
 		return
 	}

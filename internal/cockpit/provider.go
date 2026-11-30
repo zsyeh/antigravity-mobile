@@ -64,6 +64,12 @@ type CockpitQuotaResponse struct {
 	Source           string `json:"source,omitempty"`
 	CockpitInstalled bool   `json:"cockpit_installed"`
 	CockpitHint      string `json:"cockpit_hint,omitempty"`
+
+	// CurrentAccountFallback is true when CurrentAccount was resolved from Cockpit's local
+	// state file (current_account.json / legacy bind) because live Language Server identity
+	// was unavailable during this poll. Callers must not record external account switches or
+	// flap alert account state from fallback snapshots.
+	CurrentAccountFallback bool `json:"-"`
 }
 
 type accountsIndex struct {
@@ -646,6 +652,7 @@ func GetQuotas(activeEmails ...string) (*CockpitQuotaResponse, error) {
 	}
 
 	resolvedCurrentID := ""
+	resolvedFromLive := false
 
 	// 1. Live Language Server email — this is the account Antigravity is actually
 	// running as. Cockpit's current_account_id can be updated even when token
@@ -655,6 +662,7 @@ func GetQuotas(activeEmails ...string) (*CockpitQuotaResponse, error) {
 		for _, acc := range idx.Accounts {
 			if strings.ToLower(strings.TrimSpace(acc.Email)) == targetEmail {
 				resolvedCurrentID = acc.ID
+				resolvedFromLive = true
 				break
 			}
 		}
@@ -917,9 +925,10 @@ func GetQuotas(activeEmails ...string) (*CockpitQuotaResponse, error) {
 	}
 
 	resp := &CockpitQuotaResponse{
-		CurrentAccount: currentAcc,
-		Accounts:       ordered,
-		UpdatedAt:      maxUpdatedAt,
+		CurrentAccount:         currentAcc,
+		Accounts:               ordered,
+		UpdatedAt:              maxUpdatedAt,
+		CurrentAccountFallback: len(activeEmails) > 0 && !resolvedFromLive,
 	}
 
 	quotaCacheMu.Lock()

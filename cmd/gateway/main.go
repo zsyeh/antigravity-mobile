@@ -718,6 +718,19 @@ func runGatewayServerOnce(mode gatewayMode, args []string) string {
 		if notifCfg.FCMEnabled {
 			pushes = append(pushes, "FCM (Android)")
 		}
+		if notif.HasFeishu() {
+			if notif.AlertPreferences().Feishu.Enabled {
+				pushes = append(pushes, i18n.T("飞书 Webhook (已开启)", "Feishu Webhook (Enabled)"))
+			} else {
+				pushes = append(pushes, i18n.T("飞书 Webhook (已配置/当前关闭)", "Feishu Webhook (Configured/Off)"))
+			}
+			slog.Info("[Feishu] Webhook configured",
+				"webhook", notifier.RedactFeishuWebhook(notifCfg.FeishuWebhook),
+				"signed", notifCfg.FeishuSecret != "",
+				"proxy", notifCfg.FeishuProxy != "",
+				"enabled", notif.AlertPreferences().Feishu.Enabled,
+			)
+		}
 		if len(pushes) > 0 {
 			pushSummary = strings.Join(pushes, " + ")
 		}
@@ -767,6 +780,52 @@ func runGatewayServerOnce(mode gatewayMode, args []string) string {
 	if !hubCfg.Headless {
 		go proxy.PruneOrphanStitchDiskCaches()
 		defer cockpit.FlushUsageAnalytics()
+
+		if notif != nil {
+			cockpit.SetExternalSwitchCallback(func(ev cockpit.AccountSwitchEvent, competing []cockpit.CompetingAgyProcess) {
+				from := ev.FromEmail
+				if from == "" {
+					from = ev.FromAccountID
+				}
+				to := ev.ToEmail
+				if to == "" {
+					to = ev.ToAccountID
+				}
+				titleZH := "⚠️ 检测到未经授权的外部切号"
+				bodyZH := fmt.Sprintf("活跃账号由 %s 变更为 %s（外部变更，非本网关手动/自动切号）。", from, to)
+				titleEN := "⚠️ External Account Switch Detected"
+				bodyEN := fmt.Sprintf("Active account changed from %s to %s outside Multigravity.", from, to)
+				if len(competing) > 0 {
+					summary := cockpit.FormatCompetingAgyProcesses(competing)
+					bodyZH += fmt.Sprintf("\n检测到 %d 个常驻交互式 agy 进程共享同一 OAuth 凭证文件（可能触发每 55 分钟刷新覆写）：%s", len(competing), summary)
+					bodyEN += fmt.Sprintf("\nDetected %d resident interactive agy process(es) sharing the OAuth token file: %s", len(competing), summary)
+				}
+				key := fmt.Sprintf("ext_switch:%s->%s", strings.ToLower(from), strings.ToLower(to))
+				_ = notif.NotifySystemAlert(key, titleZH, bodyZH, func(lang string) (string, string) {
+					if strings.HasPrefix(strings.ToLower(lang), "zh") {
+						return titleZH, bodyZH
+					}
+					return titleEN, bodyEN
+				})
+			})
+			cockpit.SetCompetingProcessCallback(func(source string, procs []cockpit.CompetingAgyProcess) {
+				if len(procs) == 0 {
+					return
+				}
+				summary := cockpit.FormatCompetingAgyProcesses(procs)
+				titleZH := "⚠️ 检测到竞争 agy 进程（可能覆写账号凭证）"
+				bodyZH := fmt.Sprintf("在 %s 时发现 %d 个常驻交互式 agy 进程与守护进程共用 OAuth Token 文件：%s。建议清理旧终端会话以免自动刷回旧账号。", source, len(procs), summary)
+				titleEN := "⚠️ Competing agy Process Detected"
+				bodyEN := fmt.Sprintf("Found %d resident interactive agy process(es) sharing the OAuth token file during %s: %s.", len(procs), source, summary)
+				key := fmt.Sprintf("competing_agy:%d", procs[0].PID)
+				_ = notif.NotifySystemAlert(key, titleZH, bodyZH, func(lang string) (string, string) {
+					if strings.HasPrefix(strings.ToLower(lang), "zh") {
+						return titleZH, bodyZH
+					}
+					return titleEN, bodyEN
+				})
+			})
+		}
 
 		pushAlertsEnabled := notif != nil && !envDisabled("QUOTA_ALERT_ENABLED")
 		alertCfg := cockpit.QuotaAlertConfigFromEnv()
@@ -2310,8 +2369,34 @@ func buildRouterWithOptions(
 			"quota_low", updated.QuotaLow,
 			"quota_bonus_reset", updated.QuotaBonusReset,
 			"quota_anomaly", updated.QuotaAnomaly,
+			"feishu_configured", updated.FeishuConfigured,
+			"feishu_enabled", updated.Feishu.Enabled,
 		)
 		writeJSON(w, http.StatusOK, updated)
+	})
+
+	rootMux.HandleFunc("POST /api/v1/push/feishu/test", func(w http.ResponseWriter, r *http.Request) {
+		setJSONDeadline(w)
+		authedDev, _ := auth.DeviceFromContext(r.Context())
+		if authedDev != nil && strings.HasPrefix(authedDev.DeviceID, "lan-") {
+			writeJSON(w, http.StatusForbidden, map[string]string{"error": "forbidden: pairing required to test Feishu push"})
+			return
+		}
+		sink, ok := p.NotificationSink().(*notifier.Notifier)
+		if !ok || sink == nil {
+			writeJSON(w, http.StatusServiceUnavailable, map[string]string{"error": "notifier unavailable"})
+			return
+		}
+		if !sink.HasFeishu() {
+			writeJSON(w, http.StatusBadRequest, map[string]string{"error": "feishu webhook not configured on gateway"})
+			return
+		}
+		if err := sink.SendFeishuTest(r.Context()); err != nil {
+			slog.Warn("[Feishu] Test push failed", "err", err)
+			writeJSON(w, http.StatusBadGateway, map[string]string{"error": err.Error()})
+			return
+		}
+		writeJSON(w, http.StatusOK, map[string]string{"status": "ok"})
 	})
 
 	// Read-only background shadow audit summary for prompt cache miss monitoring

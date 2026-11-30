@@ -29,11 +29,15 @@ type PushPayload struct {
 	Sound       string `json:"sound,omitempty"`
 	Badge       int    `json:"badge,omitempty"`
 	Category    string `json:"category,omitempty"`
+	AlertKind   string `json:"alert_kind,omitempty"`
 	CascadeID   string `json:"cascade_id,omitempty"`
 	GatewayID   string `json:"gateway_id,omitempty"`
 	GatewayName string `json:"gateway_name,omitempty"`
 	Silent      bool   `json:"silent,omitempty"`
 	Action      string `json:"action,omitempty"`
+	// MobileSuppressed skips APNs/FCM/HubRelay when a category is disabled for mobile push
+	// but enabled for an independent channel such as Feishu.
+	MobileSuppressed bool `json:"-"`
 	// Localize optionally renders Title and Body for a specific device language ("zh"/"en"/"ja").
 	// Ignored by JSON serialization and legacy senders that read Title/Body directly.
 	Localize func(lang string) (title, body string) `json:"-"`
@@ -51,6 +55,7 @@ type Notifier struct {
 	senders          []NotificationSender
 	pushStore        *PushDeviceStore
 	apns             *APNsRelayClient
+	feishu           *FeishuClient
 	liveActivity     *LiveActivityDispatcher
 	dedup            *DedupCache
 	alertPrefs       *AlertPreferencesStore
@@ -73,6 +78,11 @@ func NewNotifier(cfg config.NotificationConfig) *Notifier {
 	}
 	if cfg.FCMEnabled || (cfg.FCMServerKey != "" && cfg.FCMDeviceToken != "") {
 		n.senders = append(n.senders, NewFCMClient(cfg))
+	}
+	if strings.TrimSpace(cfg.FeishuWebhook) != "" {
+		n.feishu = NewFeishuClient(cfg, func() FeishuAlertPreferences {
+			return n.AlertPreferences().Feishu
+		})
 	}
 	return n
 }
@@ -117,7 +127,8 @@ func (n *Notifier) IsCacheMissMonitoringActive() bool {
 	case CacheMissModeShadow:
 		return true
 	case CacheMissModeLive:
-		return n.AlertPreferences().CacheMiss
+		prefs := n.AlertPreferences()
+		return prefs.CacheMiss || (prefs.FeishuConfigured && prefs.Feishu.Allows(AlertKindCacheMiss))
 	default:
 		return false
 	}
@@ -140,11 +151,16 @@ func (n *Notifier) AlertPreferences() AlertPreferences {
 	}
 	n.mu.RLock()
 	store := n.alertPrefs
+	feishuConfigured := n.feishu != nil && n.feishu.IsConfigured()
 	n.mu.RUnlock()
+	var out AlertPreferences
 	if store == nil {
-		return DefaultAlertPreferences()
+		out = DefaultAlertPreferences()
+	} else {
+		out = store.Get()
 	}
-	return store.Get()
+	out.FeishuConfigured = feishuConfigured
+	return out
 }
 
 // UpdateAlertPreferences applies a partial preference update and persists it.
@@ -157,8 +173,56 @@ func (n *Notifier) UpdateAlertPreferences(patch AlertPreferencesPatch) (AlertPre
 		n.alertPrefs = NewAlertPreferencesStore("")
 	}
 	store := n.alertPrefs
+	feishuConfigured := n.feishu != nil && n.feishu.IsConfigured()
 	n.mu.Unlock()
-	return store.Update(patch)
+	out, err := store.Update(patch)
+	out.FeishuConfigured = feishuConfigured
+	return out, err
+}
+
+// HasFeishu reports whether a Feishu custom bot webhook is configured on this gateway.
+func (n *Notifier) HasFeishu() bool {
+	if n == nil {
+		return false
+	}
+	n.mu.RLock()
+	defer n.mu.RUnlock()
+	return n.feishu != nil && n.feishu.IsConfigured()
+}
+
+// FeishuClient returns the attached Feishu webhook client, if configured.
+func (n *Notifier) FeishuClient() *FeishuClient {
+	if n == nil {
+		return nil
+	}
+	n.mu.RLock()
+	defer n.mu.RUnlock()
+	return n.feishu
+}
+
+// SendFeishuTest dispatches a test alert to the configured Feishu webhook.
+func (n *Notifier) SendFeishuTest(ctx context.Context) error {
+	if n == nil {
+		return fmt.Errorf("notifier unavailable")
+	}
+	n.mu.RLock()
+	fc := n.feishu
+	gwName := n.gatewayName
+	if n.cfg.PushRedact {
+		gwName = ""
+	}
+	n.mu.RUnlock()
+	if fc == nil || !fc.IsConfigured() {
+		return fmt.Errorf("feishu webhook not configured on gateway")
+	}
+	return fc.SendTest(ctx, gwName)
+}
+
+func (n *Notifier) feishuAllows(kind string) bool {
+	if !n.HasFeishu() {
+		return false
+	}
+	return n.AlertPreferences().Feishu.Allows(kind)
 }
 
 // SetSender updates the notification sender (e.g. for testing or alternative channels).
@@ -509,7 +573,7 @@ func (n *Notifier) CanActivateDynamically() bool {
 	}
 	n.mu.RLock()
 	defer n.mu.RUnlock()
-	return n.apns != nil || n.pushStore != nil || n.hubRelaySender != nil
+	return n.apns != nil || n.pushStore != nil || n.hubRelaySender != nil || (n.feishu != nil && n.feishu.IsConfigured())
 }
 
 // IsEnabled reports whether notifications are actively configured and ready to send.
@@ -518,17 +582,23 @@ func (n *Notifier) IsEnabled() bool {
 		return false
 	}
 	n.mu.RLock()
-	defer n.mu.RUnlock()
-	if n.hubRelaySender != nil {
+	hubRelay := n.hubRelaySender != nil
+	fcmDirect := n.cfg.Enabled && len(n.senders) > 0
+	fcmStore := n.pushStore != nil && n.pushStore.HasFCMTargets() && len(n.senders) > 0
+	apnsReady := n.apns != nil && n.apns.HasAlertTargets()
+	feishuReady := n.feishu != nil && n.feishu.IsConfigured()
+	store := n.alertPrefs
+	n.mu.RUnlock()
+	if hubRelay || fcmDirect || fcmStore || apnsReady {
 		return true
 	}
-	if n.cfg.Enabled && len(n.senders) > 0 {
-		return true
+	if feishuReady {
+		if store == nil {
+			return DefaultAlertPreferences().Feishu.Enabled
+		}
+		return store.Get().Feishu.Enabled
 	}
-	if n.pushStore != nil && n.pushStore.HasFCMTargets() && len(n.senders) > 0 {
-		return true
-	}
-	return n.apns != nil && n.apns.HasAlertTargets()
+	return false
 }
 
 func appendGatewayQueryParam(rawURL, gatewayID string) string {
@@ -555,17 +625,33 @@ func (n *Notifier) sendToAll(ctx context.Context, payload PushPayload) error {
 	gwID := n.gatewayID
 	gwName := n.gatewayName
 	redacted := n.cfg.PushRedact
-	senders := make([]NotificationSender, 0, len(n.senders)+1)
-	if n.cfg.Enabled || (n.pushStore != nil && n.pushStore.HasFCMTargets()) {
-		senders = append(senders, n.senders...)
-	}
-	if n.apns != nil && n.apns.HasAlertTargets() {
-		senders = append(senders, n.apns)
-	}
-	if n.hubRelaySender != nil {
-		senders = append(senders, n.hubRelaySender)
+	feishu := n.feishu
+	store := n.alertPrefs
+	senders := make([]NotificationSender, 0, len(n.senders)+3)
+	if !payload.MobileSuppressed {
+		if n.cfg.Enabled || (n.pushStore != nil && n.pushStore.HasFCMTargets()) {
+			senders = append(senders, n.senders...)
+		}
+		if n.apns != nil && n.apns.HasAlertTargets() {
+			senders = append(senders, n.apns)
+		}
+		if n.hubRelaySender != nil {
+			senders = append(senders, n.hubRelaySender)
+		}
 	}
 	n.mu.RUnlock()
+
+	if feishu != nil && feishu.IsConfigured() && !payload.Silent {
+		var feishuPrefs FeishuAlertPreferences
+		if store != nil {
+			feishuPrefs = store.Get().Feishu
+		} else {
+			feishuPrefs = DefaultFeishuAlertPreferences()
+		}
+		if feishuPrefs.Allows(resolvePayloadAlertKind(payload)) {
+			senders = append(senders, feishu)
+		}
+	}
 
 	if payload.GatewayID == "" {
 		payload.GatewayID = gwID
@@ -580,6 +666,10 @@ func (n *Notifier) sendToAll(ctx context.Context, payload PushPayload) error {
 	}
 
 	if len(senders) == 0 {
+		if payload.MobileSuppressed || (feishu != nil && feishu.IsConfigured()) {
+			// Category filtered out on all active channels; not a transport error.
+			return nil
+		}
 		return fmt.Errorf("no notification senders configured")
 	}
 
@@ -723,6 +813,7 @@ func (n *Notifier) NotifyAction(cascadeID, title string, pi *proxy.PendingIntera
 		Level:     "timeSensitive",
 		Sound:     n.cfg.SoundAction,
 		Category:  category,
+		AlertKind: AlertKindApproval,
 		CascadeID: cascadeID,
 		Localize:  buildActionCopy,
 	}
@@ -767,6 +858,7 @@ func (n *Notifier) NotifyProceed(cascadeID, title string, totalSteps int) error 
 		Level:     "timeSensitive",
 		Sound:     n.cfg.SoundAction,
 		Category:  "antigravity_proceed",
+		AlertKind: AlertKindApproval,
 		CascadeID: cascadeID,
 		Localize:  buildProceedCopy,
 	}
@@ -812,7 +904,13 @@ func (n *Notifier) NotifyDismissApproval(cascadeID, dismissKey string) error {
 
 // NotifyCompleted sends a notification when a cascade completes all steps successfully.
 func (n *Notifier) NotifyCompleted(cascadeID, title string, totalSteps int) error {
-	if !n.IsEnabled() || !n.AlertPreferences().TaskCompletion {
+	if !n.IsEnabled() {
+		return nil
+	}
+	prefs := n.AlertPreferences()
+	mobileAllowed := prefs.TaskCompletion
+	feishuAllowed := prefs.FeishuConfigured && prefs.Feishu.Allows(AlertKindTaskCompleted)
+	if !mobileAllowed && !feishuAllowed {
 		return nil
 	}
 
@@ -835,16 +933,18 @@ func (n *Notifier) NotifyCompleted(cascadeID, title string, totalSteps int) erro
 	notifTitle, notifBody := buildCompletedCopy("")
 
 	payload := PushPayload{
-		Title:     notifTitle,
-		Body:      notifBody,
-		Icon:      n.cfg.IconURL,
-		Group:     n.cfg.Group,
-		URL:       fmt.Sprintf("antigravity://cascade/%s", cascadeID),
-		Level:     "active",
-		Sound:     n.cfg.SoundComplete,
-		Category:  "antigravity_complete",
-		CascadeID: cascadeID,
-		Localize:  buildCompletedCopy,
+		Title:            notifTitle,
+		Body:             notifBody,
+		Icon:             n.cfg.IconURL,
+		Group:            n.cfg.Group,
+		URL:              fmt.Sprintf("antigravity://cascade/%s", cascadeID),
+		Level:            "active",
+		Sound:            n.cfg.SoundComplete,
+		Category:         "antigravity_complete",
+		AlertKind:        AlertKindTaskCompleted,
+		CascadeID:        cascadeID,
+		MobileSuppressed: !mobileAllowed,
+		Localize:         buildCompletedCopy,
 	}
 
 	if err := n.sendToAll(context.Background(), payload); err != nil {
@@ -856,7 +956,13 @@ func (n *Notifier) NotifyCompleted(cascadeID, title string, totalSteps int) erro
 
 // NotifyFailed sends a notification when a cascade fails or terminates abnormally.
 func (n *Notifier) NotifyFailed(cascadeID, title string, totalSteps int) error {
-	if !n.IsEnabled() || !n.AlertPreferences().TaskCompletion {
+	if !n.IsEnabled() {
+		return nil
+	}
+	prefs := n.AlertPreferences()
+	mobileAllowed := prefs.TaskCompletion
+	feishuAllowed := prefs.FeishuConfigured && prefs.Feishu.Allows(AlertKindTaskFailed)
+	if !mobileAllowed && !feishuAllowed {
 		return nil
 	}
 
@@ -879,16 +985,18 @@ func (n *Notifier) NotifyFailed(cascadeID, title string, totalSteps int) error {
 	notifTitle, notifBody := buildFailedCopy("")
 
 	payload := PushPayload{
-		Title:     notifTitle,
-		Body:      notifBody,
-		Icon:      n.cfg.IconURL,
-		Group:     n.cfg.Group,
-		URL:       fmt.Sprintf("antigravity://cascade/%s", cascadeID),
-		Level:     "timeSensitive",
-		Sound:     "failure",
-		Category:  "antigravity_error",
-		CascadeID: cascadeID,
-		Localize:  buildFailedCopy,
+		Title:            notifTitle,
+		Body:             notifBody,
+		Icon:             n.cfg.IconURL,
+		Group:            n.cfg.Group,
+		URL:              fmt.Sprintf("antigravity://cascade/%s", cascadeID),
+		Level:            "timeSensitive",
+		Sound:            "failure",
+		Category:         "antigravity_error",
+		AlertKind:        AlertKindTaskFailed,
+		CascadeID:        cascadeID,
+		MobileSuppressed: !mobileAllowed,
+		Localize:         buildFailedCopy,
 	}
 
 	if err := n.sendToAll(context.Background(), payload); err != nil {
@@ -928,16 +1036,60 @@ func (n *Notifier) NotifyCockpitAlert(title, message string) error {
 	notifTitle, notifBody := buildCockpitCopy("")
 
 	payload := PushPayload{
-		Title:    notifTitle,
-		Body:     notifBody,
-		Icon:     n.cfg.IconURL,
-		Group:    n.cfg.Group,
-		Level:    "timeSensitive",
-		Sound:    "failure",
-		Category: "cockpit_alert",
-		Localize: buildCockpitCopy,
+		Title:     notifTitle,
+		Body:      notifBody,
+		Icon:      n.cfg.IconURL,
+		Group:     n.cfg.Group,
+		Level:     "timeSensitive",
+		Sound:     "failure",
+		Category:  "cockpit_alert",
+		AlertKind: AlertKindSystemAlert,
+		Localize:  buildCockpitCopy,
 	}
 
+	if err := n.sendToAll(context.Background(), payload); err != nil {
+		n.dedup.Remove(dedupKey)
+		return err
+	}
+	return nil
+}
+
+// NotifySystemAlert dispatches a deduplicated gateway system/security anomaly alert
+// (e.g. unexpected external account switch or competing interactive agy process detected).
+func (n *Notifier) NotifySystemAlert(key, title, body string, localize func(lang string) (string, string)) error {
+	if !n.IsEnabled() {
+		return nil
+	}
+	dedupKey := "sys:" + strings.TrimSpace(key)
+	if dedupKey == "sys:" {
+		dedupKey = "sys:generic"
+	}
+	if !n.dedup.TryNotify(dedupKey, 15*time.Minute) {
+		return nil
+	}
+	if n.Redacted() {
+		title = "系统状态异常"
+		body = "网关检测到需要关注的运行或账号状态变更，请打开 Multigravity 查看。"
+		localize = func(lang string) (string, string) {
+			if strings.HasPrefix(strings.ToLower(lang), "zh") {
+				return "系统状态异常", "网关检测到需要关注的运行或账号状态变更，请打开 Multigravity 查看。"
+			}
+			return "System Anomaly Alert", "Gateway detected a runtime or account status change requiring attention."
+		}
+	}
+
+	payload := PushPayload{
+		Title:     title,
+		Body:      body,
+		Icon:      n.cfg.IconURL,
+		Group:     n.cfg.Group,
+		URL:       "antigravity://quota",
+		Level:     "timeSensitive",
+		Sound:     n.cfg.SoundAction,
+		Category:  "system_alert",
+		AlertKind: AlertKindSystemAlert,
+		Localize:  localize,
+	}
 	if err := n.sendToAll(context.Background(), payload); err != nil {
 		n.dedup.Remove(dedupKey)
 		return err
@@ -963,7 +1115,24 @@ func (n *Notifier) notifyQuotaAlert(key, title, body string, critical bool, loca
 	return n.notifyQuotaAlertWithLevel(level, key, title, body, critical, localize)
 }
 
+func quotaAlertKindForLevel(level string) string {
+	switch strings.ToLower(strings.TrimSpace(level)) {
+	case "bonus_reset":
+		return AlertKindQuotaBonusReset
+	case "anomaly":
+		return AlertKindQuotaAnomaly
+	case "info", "auto_switch":
+		return AlertKindSystemAlert
+	default:
+		return AlertKindQuotaLow
+	}
+}
+
 func (n *Notifier) notifyQuotaAlertWithLevel(level, key, title, body string, critical bool, localize func(lang string) (string, string)) error {
+	return n.notifyQuotaAlertWithOptions(level, key, title, body, critical, false, localize)
+}
+
+func (n *Notifier) notifyQuotaAlertWithOptions(level, key, title, body string, critical, mobileSuppressed bool, localize func(lang string) (string, string)) error {
 	if !n.IsEnabled() {
 		return nil
 	}
@@ -983,14 +1152,16 @@ func (n *Notifier) notifyQuotaAlertWithLevel(level, key, title, body string, cri
 	}
 
 	payload := PushPayload{
-		Title:    title,
-		Body:     body,
-		Icon:     n.cfg.IconURL,
-		Group:    n.cfg.Group,
-		URL:      "antigravity://quota",
-		Level:    "active",
-		Category: "quota_alert",
-		Localize: localize,
+		Title:            title,
+		Body:             body,
+		Icon:             n.cfg.IconURL,
+		Group:            n.cfg.Group,
+		URL:              "antigravity://quota",
+		Level:            "active",
+		Category:         "quota_alert",
+		AlertKind:        quotaAlertKindForLevel(level),
+		MobileSuppressed: mobileSuppressed,
+		Localize:         localize,
 	}
 	if critical {
 		// 紧急一档：时效性通知 + 告警音，能穿透专注模式（但不用 critical，那会无视静音开关）
@@ -1014,21 +1185,20 @@ func (n *Notifier) NotifyQuotaAlertWithLevel(level, key, title, body string) err
 func (n *Notifier) NotifyQuotaAlertLocalized(level, key, title, body string, localize func(lang string) (string, string)) error {
 	prefs := n.AlertPreferences()
 	normLevel := strings.ToLower(strings.TrimSpace(level))
+	var mobileAllowed bool
 	switch normLevel {
 	case "bonus_reset":
-		if !prefs.QuotaBonusReset {
-			return nil
-		}
+		mobileAllowed = prefs.QuotaBonusReset
 	case "anomaly":
-		if !prefs.QuotaAnomaly {
-			return nil
-		}
+		mobileAllowed = prefs.QuotaAnomaly
 	default:
-		if !prefs.QuotaLow {
-			return nil
-		}
+		mobileAllowed = prefs.QuotaLow
 	}
-	return n.notifyQuotaAlertWithLevel(normLevel, key, title, body, normLevel == "critical", localize)
+	feishuAllowed := prefs.FeishuConfigured && prefs.Feishu.Allows(quotaAlertKindForLevel(normLevel))
+	if !mobileAllowed && !feishuAllowed {
+		return nil
+	}
+	return n.notifyQuotaAlertWithOptions(normLevel, key, title, body, normLevel == "critical", !mobileAllowed, localize)
 }
 
 func pickModelName(details *proxy.TrajectoryDetails, meter *proxy.ContextMeterItem) string {
@@ -1089,8 +1259,11 @@ func (n *Notifier) ObserveCacheMiss(obs CacheMissObservation) error {
 	if mode == CacheMissModeOff || obs.CascadeID == "" {
 		return nil
 	}
-	if mode == CacheMissModeLive && !n.AlertPreferences().CacheMiss {
-		return nil
+	if mode == CacheMissModeLive {
+		prefs := n.AlertPreferences()
+		if !prefs.CacheMiss && !(prefs.FeishuConfigured && prefs.Feishu.Allows(AlertKindCacheMiss)) {
+			return nil
+		}
 	}
 	obs.Mode = mode
 
@@ -1137,8 +1310,11 @@ func (n *Notifier) NotifyCacheMissAlert(cascadeID, title string, streak int, mis
 	if mode == CacheMissModeOff || cascadeID == "" {
 		return nil
 	}
-	if mode == CacheMissModeLive && !n.AlertPreferences().CacheMiss {
-		return nil
+	if mode == CacheMissModeLive {
+		prefs := n.AlertPreferences()
+		if !prefs.CacheMiss && !(prefs.FeishuConfigured && prefs.Feishu.Allows(AlertKindCacheMiss)) {
+			return nil
+		}
 	}
 	if streak < cacheMissAlertMinStreak || missTokens < cacheMissAlertMinTokens {
 		return nil
@@ -1156,6 +1332,12 @@ func (n *Notifier) NotifyCacheMissAlert(cascadeID, title string, streak int, mis
 
 func (n *Notifier) sendCacheMissPush(cascadeID, title string, streak int, missTokens int64) error {
 	if !n.IsEnabled() {
+		return nil
+	}
+	prefs := n.AlertPreferences()
+	mobileAllowed := prefs.CacheMiss
+	feishuAllowed := prefs.FeishuConfigured && prefs.Feishu.Allows(AlertKindCacheMiss)
+	if !mobileAllowed && !feishuAllowed {
 		return nil
 	}
 
@@ -1177,16 +1359,18 @@ func (n *Notifier) sendCacheMissPush(cascadeID, title string, streak int, missTo
 	notifTitle, notifBody := buildCacheMissCopy("")
 
 	payload := PushPayload{
-		Title:     notifTitle,
-		Body:      notifBody,
-		Icon:      n.cfg.IconURL,
-		Group:     n.cfg.Group,
-		URL:       fmt.Sprintf("antigravity://cascade/%s", cascadeID),
-		Level:     "timeSensitive",
-		Sound:     n.cfg.SoundAction,
-		Category:  "cache_miss_alert",
-		CascadeID: cascadeID,
-		Localize:  buildCacheMissCopy,
+		Title:            notifTitle,
+		Body:             notifBody,
+		Icon:             n.cfg.IconURL,
+		Group:            n.cfg.Group,
+		URL:              fmt.Sprintf("antigravity://cascade/%s", cascadeID),
+		Level:            "timeSensitive",
+		Sound:            n.cfg.SoundAction,
+		Category:         "cache_miss_alert",
+		AlertKind:        AlertKindCacheMiss,
+		CascadeID:        cascadeID,
+		MobileSuppressed: !mobileAllowed,
+		Localize:         buildCacheMissCopy,
 	}
 
 	if err := n.sendToAll(context.Background(), payload); err != nil {
@@ -1200,7 +1384,13 @@ func (n *Notifier) sendCacheMissPush(cascadeID, title string, streak int, missTo
 // text, thinking, or plan progress for an extended period.
 func (n *Notifier) NotifyStallAlert(cascadeID, title string, stalledMinutes, totalSteps int) error {
 	cascadeID = strings.TrimSpace(cascadeID)
-	if !n.IsEnabled() || !n.AlertPreferences().TaskStall || cascadeID == "" || stalledMinutes <= 0 {
+	if !n.IsEnabled() || cascadeID == "" || stalledMinutes <= 0 {
+		return nil
+	}
+	prefs := n.AlertPreferences()
+	mobileAllowed := prefs.TaskStall
+	feishuAllowed := prefs.FeishuConfigured && prefs.Feishu.Allows(AlertKindTaskStall)
+	if !mobileAllowed && !feishuAllowed {
 		return nil
 	}
 
@@ -1221,16 +1411,18 @@ func (n *Notifier) NotifyStallAlert(cascadeID, title string, stalledMinutes, tot
 	notifTitle, notifBody := buildStallCopy("")
 
 	payload := PushPayload{
-		Title:     notifTitle,
-		Body:      notifBody,
-		Icon:      n.cfg.IconURL,
-		Group:     n.cfg.Group,
-		URL:       fmt.Sprintf("antigravity://cascade/%s", cascadeID),
-		Level:     "timeSensitive",
-		Sound:     n.cfg.SoundAction,
-		Category:  "task_stall_alert",
-		CascadeID: cascadeID,
-		Localize:  buildStallCopy,
+		Title:            notifTitle,
+		Body:             notifBody,
+		Icon:             n.cfg.IconURL,
+		Group:            n.cfg.Group,
+		URL:              fmt.Sprintf("antigravity://cascade/%s", cascadeID),
+		Level:            "timeSensitive",
+		Sound:            n.cfg.SoundAction,
+		Category:         "task_stall_alert",
+		AlertKind:        AlertKindTaskStall,
+		CascadeID:        cascadeID,
+		MobileSuppressed: !mobileAllowed,
+		Localize:         buildStallCopy,
 	}
 
 	if err := n.sendToAll(context.Background(), payload); err != nil {
