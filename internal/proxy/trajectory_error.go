@@ -176,7 +176,9 @@ func ClassifyErrorKind(errText string) string {
 		return "context_overflow"
 	}
 	if strings.Contains(s, "429") ||
+		strings.Contains(s, "resource_exhausted") ||
 		strings.Contains(s, "resource has been exhausted") ||
+		strings.Contains(s, "third-party quota") ||
 		strings.Contains(s, "rate limit") ||
 		strings.Contains(s, "quota exceeded") {
 		return "rate_limited"

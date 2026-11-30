@@ -256,3 +256,89 @@ func TestParseCompetingAgyProcesses(t *testing.T) {
 		t.Fatalf("unexpected PIDs: %+v", procs)
 	}
 }
+
+func TestQuotaAlerterSuppressesDuplicateRapidDropAfterExhausted(t *testing.T) {
+	now := time.Date(2026, 11, 30, 16, 0, 0, 0, time.UTC)
+	var alerts []QuotaAlert
+	a := newQuotaAlerter(QuotaAlertConfig{
+		Now:    func() time.Time { return now },
+		Lang:   func() string { return "en" },
+		Notify: func(al QuotaAlert) { alerts = append(alerts, al) },
+	})
+
+	reset5h := now.Add(2 * time.Hour).Format(time.RFC3339)
+	f97 := 0.9692
+	a.Observe(&CockpitQuotaResponse{
+		CurrentAccount: &AccountQuota{
+			ID:        "acc-1",
+			Email:     "u@example.com",
+			IsCurrent: true,
+			UpdatedAt: now.UnixMilli(),
+			Claude5h:  makeMetric(&f97, reset5h),
+		},
+	}, "u@example.com")
+
+	// Drop to 0% -> fires critical low-quota alert ONLY (not rapid drop).
+	now = now.Add(8 * time.Minute)
+	f0 := 0.0
+	a.Observe(&CockpitQuotaResponse{
+		CurrentAccount: &AccountQuota{
+			ID:        "acc-1",
+			Email:     "u@example.com",
+			IsCurrent: true,
+			UpdatedAt: now.UnixMilli(),
+			Claude5h:  makeMetric(&f0, reset5h),
+		},
+	}, "u@example.com")
+
+	// Next remote cache update 2 minutes later still at 0%: must NOT fire a duplicate rapid-drop alert.
+	now = now.Add(2 * time.Minute)
+	a.Observe(&CockpitQuotaResponse{
+		CurrentAccount: &AccountQuota{
+			ID:        "acc-1",
+			Email:     "u@example.com",
+			IsCurrent: true,
+			UpdatedAt: now.UnixMilli(),
+			Claude5h:  makeMetric(&f0, reset5h),
+		},
+	}, "u@example.com")
+
+	if len(alerts) != 1 || alerts[0].Level != "critical" {
+		t.Fatalf("expected exactly 1 critical alert without duplicate rapid-drop, got %d: %+v", len(alerts), alerts)
+	}
+}
+
+func TestLiveQuotaContradictsStatusIgnoresClaudeConstantOne(t *testing.T) {
+	f0 := 0.0
+	f50 := 0.5
+	f1 := 1.0
+	f32 := 0.32
+	acc := &AccountQuota{
+		Claude5h:     makeMetric(&f0, "2030-01-01T10:00:00Z"),
+		ClaudeWeekly: makeMetric(&f50, "2030-01-07T10:00:00Z"),
+		Gemini5h:     makeMetric(&f32, "2030-01-01T10:00:00Z"),
+	}
+	models := []struct {
+		Label     string `json:"label"`
+		ModelID   string `json:"modelId"`
+		QuotaInfo struct {
+			RemainingFraction *float64 `json:"remainingFraction"`
+			ResetTime         string   `json:"resetTime"`
+		} `json:"quotaInfo"`
+	}{
+		{
+			Label:   "Claude Opus 5.5 (High)",
+			ModelID: "claude-opus-5-5-high",
+		},
+		{
+			Label:   "Gemini 4 Neon (High)",
+			ModelID: "gemini-4-neon-high",
+		},
+	}
+	models[0].QuotaInfo.RemainingFraction = &f1
+	models[1].QuotaInfo.RemainingFraction = &f32
+
+	if liveQuotaContradictsStatus(acc, models) {
+		t.Fatal("expected constant 1.0 on upstream Claude model quotaInfo not to flag status contradiction")
+	}
+}

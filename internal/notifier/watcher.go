@@ -46,6 +46,7 @@ type Watcher struct {
 	initialSyncAt      time.Time
 	lastActivityAt     time.Time
 	onActivity         func(active bool)
+	onTaskTerminal     func(cascadeID string, failed bool)
 	alertCh            chan func()
 	cacheGuardInterval time.Duration
 	stallThreshold     time.Duration
@@ -159,6 +160,26 @@ func (w *Watcher) notifyActivity(active bool) {
 	w.mu.RUnlock()
 	if fn != nil {
 		fn(active)
+	}
+}
+
+// SetOnTaskTerminal registers a callback invoked whenever a tracked session reaches
+// a terminal FAILED or COMPLETED state (used e.g. to trigger immediate quota refresh).
+func (w *Watcher) SetOnTaskTerminal(fn func(cascadeID string, failed bool)) {
+	if w == nil {
+		return
+	}
+	w.mu.Lock()
+	w.onTaskTerminal = fn
+	w.mu.Unlock()
+}
+
+func (w *Watcher) notifyTaskTerminal(cascadeID string, failed bool) {
+	w.mu.RLock()
+	fn := w.onTaskTerminal
+	w.mu.RUnlock()
+	if fn != nil {
+		fn(cascadeID, failed)
 	}
 }
 
@@ -838,6 +859,9 @@ func (w *Watcher) scanOnceWithMaxAge(summaryMaxAge time.Duration) int {
 							enqueued = false
 						}
 					}
+					if enqueued {
+						w.notifyTaskTerminal(cid, true)
+					}
 				} else if (details.Status == "CASCADE_RUN_STATUS_COMPLETED" || details.Status == "CASCADE_RUN_STATUS_IDLE") && details.TotalSteps > 0 {
 					inProgress, _ := IsCascadeInProgress(details, job.hasSubagent)
 					if inProgress {
@@ -864,6 +888,9 @@ func (w *Watcher) scanOnceWithMaxAge(summaryMaxAge time.Duration) int {
 							if !w.dispatchAlert(func() { w.notifier.EmitLiveEnd(context.Background(), cid, dTitle, "COMPLETED", totalSteps) }) {
 								enqueued = false
 							}
+						}
+						if enqueued {
+							w.notifyTaskTerminal(cid, false)
 						}
 					}
 				} else if job.prevPendingApprovalKey != "" {
@@ -917,6 +944,9 @@ func (w *Watcher) scanOnceWithMaxAge(summaryMaxAge time.Duration) int {
 								}
 							}
 						}
+						if enqueued {
+							w.notifyTaskTerminal(cid, true)
+						}
 					} else if details.TotalSteps > 0 {
 						setPending("")
 						cid, dTitle, totalSteps := id, details.Title, details.TotalSteps
@@ -927,6 +957,9 @@ func (w *Watcher) scanOnceWithMaxAge(summaryMaxAge time.Duration) int {
 							if !w.dispatchAlert(func() { w.notifier.EmitLiveEnd(context.Background(), cid, dTitle, "COMPLETED", totalSteps) }) {
 								enqueued = false
 							}
+						}
+						if enqueued {
+							w.notifyTaskTerminal(cid, false)
 						}
 					}
 					if !enqueued {

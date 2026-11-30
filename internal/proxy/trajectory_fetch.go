@@ -1611,7 +1611,7 @@ func (p *Proxy) fetchUpstreamGeneratorMetadata(cascadeID string, port int, token
 	mergedSteps := mergeSessionStepUsages(prevSteps, reqOffset, sum.stepUsages)
 	applySessionUsageTotals(item, mergedSteps)
 
-	// Feed live per-step speed and pool token samples into cockpit stats (deduplicated by responseID).
+	// Feed live per-step speed and pool token samples into cockpit stats (deduplicated by responseID/step key).
 	if item.ModelName != "" {
 		lastRespID := ""
 		for i := len(mergedSteps) - 1; i >= 0; i-- {
@@ -1623,9 +1623,49 @@ func (p *Proxy) fetchUpstreamGeneratorMetadata(cascadeID string, port int, token
 		if item.TokensPerSecond > 0 {
 			cockpit.RecordModelSpeedSample(item.ModelName, item.TokensPerSecond, item.TimeToFirstToken, lastRespID, time.Now())
 		}
-		if item.InputTokens+item.CacheReadTokens+item.OutputTokens > 0 && lastRespID != "" {
-			activeEmail, _, _ := p.GetActiveUserStatus()
-			cockpit.RecordPoolUsageEventForAccount(time.Now(), activeEmail, item.ModelName, item.InputTokens, item.CacheReadTokens, item.OutputTokens, item.ThinkingTokens, lastRespID)
+	}
+	// Record every newly observed generatorMetadata step with usage (including CHECKPOINT/compact steps
+	// or multi-step bursts where intermediate steps might otherwise be skipped or lack a responseId).
+	{
+		activeEmail, _, _ := p.GetActiveUserStatus()
+		nowTS := time.Now()
+		recordedAny := false
+		for i, st := range mergedSteps {
+			if !st.hasUsage || st.input+st.cacheRead+st.output+st.thinking <= 0 {
+				continue
+			}
+			// Skip already-known prefix steps on incremental polls to avoid redundant work.
+			if reqOffset > 0 && i < reqOffset && i < len(prevSteps) && prevSteps[i].hasUsage {
+				continue
+			}
+			stepModel := strings.TrimSpace(st.model)
+			if stepModel == "" {
+				stepModel = strings.TrimSpace(item.ModelName)
+			}
+			if stepModel == "" {
+				continue
+			}
+			rid := strings.TrimSpace(st.responseID)
+			if rid == "" && cascadeID != "" {
+				rid = fmt.Sprintf("%s:gm:%d", cascadeID, i)
+			}
+			if rid == "" {
+				continue
+			}
+			cockpit.RecordPoolUsageEventForAccount(nowTS, activeEmail, stepModel, st.input, st.cacheRead, st.output, st.thinking, rid)
+			recordedAny = true
+		}
+		if !recordedAny && item.ModelName != "" && item.InputTokens+item.CacheReadTokens+item.OutputTokens > 0 {
+			lastRespID := ""
+			for i := len(mergedSteps) - 1; i >= 0; i-- {
+				if mergedSteps[i].hasUsage && mergedSteps[i].responseID != "" {
+					lastRespID = mergedSteps[i].responseID
+					break
+				}
+			}
+			if lastRespID != "" {
+				cockpit.RecordPoolUsageEventForAccount(nowTS, activeEmail, item.ModelName, item.InputTokens, item.CacheReadTokens, item.OutputTokens, item.ThinkingTokens, lastRespID)
+			}
 		}
 	}
 

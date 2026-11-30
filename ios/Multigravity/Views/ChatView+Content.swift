@@ -911,9 +911,7 @@ extension ChatView {
             onUndo: { msg in viewModel.requestUndo(for: msg) },
             onExportMarkdown: { viewModel.exportMarkdown() },
             onCompact: {
-                Task {
-                    _ = await viewModel.sendCompactCommand()
-                }
+                requestCompactCommand()
             },
             onStartNewSession: {
                 NotificationCenter.default.post(

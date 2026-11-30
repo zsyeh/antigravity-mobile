@@ -22,9 +22,20 @@ public struct ChatView: View {
     @State var showCameraUnavailableAlert = false
     @State var showCameraPermissionAlert = false
     @State var showMicrophonePermissionAlert = false
+    struct PendingCrossModelCompact {
+        let warning: ChatViewModel.CrossModelCompactWarning
+        let isQuickCompact: Bool
+        let text: String
+        let images: [Data]
+        let files: [DraftFile]
+        let slashCommands: [SlashCommandOption]
+        let contextItems: [ContextMentionItem]
+    }
+
     @State var showOtherSessionRecordingAlert = false
     @State var showSendQueuedNowConfirmAlert = false
     @State var queuedItemToSendNow: QueuedMessageItem? = nil
+    @State var pendingCrossModelCompact: PendingCrossModelCompact? = nil
     @ObservedObject var audioRecorder = AudioRecorderManager.shared
     @ObservedObject var voiceCall = VoiceCallManager.shared
     @State var dictationManager = AudioDictationManager()
@@ -354,6 +365,7 @@ public struct ChatView: View {
         }
         .onChange(of: modelPickerState.isPresented) { _, presented in
             if presented {
+                NotificationCenter.default.post(name: .quotaRefreshRequested, object: false)
                 if workflowPickerState.isPresented { workflowPickerState.dismiss() }
                 if commitPickerState.isPresented { commitPickerState.dismiss() }
             }
@@ -761,7 +773,10 @@ public struct ChatView: View {
                         hasPendingInteraction: hasPending,
                         canCompact: !viewModel.cascadeId.hasPrefix("local_draft_") && !viewModel.isSubagentSession,
                         onCompact: {
-                            Task { _ = await viewModel.sendCompactCommand() }
+                            showContextAuditSheet = false
+                            DispatchQueue.main.asyncAfter(deadline: .now() + 0.2) {
+                                requestCompactCommand()
+                            }
                         },
                         onStartNewSession: {
                             NotificationCenter.default.post(
@@ -868,6 +883,40 @@ public struct ChatView: View {
             } message: {
                 Text("开启后 Agent 将自动执行终端命令并访问工作区外文件（同步作用于桌面端全部会话）。建议仅在可信或隔离环境中使用。")
             }
+            .alert(
+                "跨模型压缩风险提示",
+                isPresented: Binding(
+                    get: { pendingCrossModelCompact != nil },
+                    set: { if !$0 { pendingCrossModelCompact = nil } }
+                ),
+                presenting: pendingCrossModelCompact
+            ) { pending in
+                Button("先用 \(pending.warning.originalModelDisplayName) 压缩（推荐）") {
+                    let action = pending
+                    pendingCrossModelCompact = nil
+                    executePendingCrossModelCompact(action, useOriginalModel: true)
+                }
+                Button("仍用 \(pending.warning.targetModelDisplayName) 压缩", role: .destructive) {
+                    let action = pending
+                    pendingCrossModelCompact = nil
+                    executePendingCrossModelCompact(action, useOriginalModel: false)
+                }
+                Button("取消", role: .cancel) {
+                    pendingCrossModelCompact = nil
+                }
+            } message: { pending in
+                let w = pending.warning
+                let tokHint: String = {
+                    guard w.usedTokens >= 1_000 else { return "" }
+                    let k = Double(w.usedTokens) / 1000.0
+                    return k >= 100 ? String(format: "（约 %.0fK tokens）", k) : String(format: "（约 %.1fK tokens）", k)
+                }()
+                if w.isSwitchingToClaude {
+                    Text("当前会话历史\(tokHint)由 \(w.originalModelDisplayName) 生成。直接切到 \(w.targetModelDisplayName) 执行 /compact 会导致 0% 缓存命中，可能单次耗尽 Claude 5h 额度。\n\n建议先用原模型完成压缩，再切到 Claude 继续对话。")
+                } else {
+                    Text("当前会话历史\(tokHint)由 \(w.originalModelDisplayName) 生成。直接切到 \(w.targetModelDisplayName) 执行 /compact 将无法复用原模型 Prompt Cache。\n\n建议先用原模型完成压缩后再切换模型。")
+                }
+            }
             .onReceive(NotificationCenter.default.publisher(for: .dismissAllPresentedModals)) { _ in
                 dismissChatModals()
             }
@@ -897,6 +946,7 @@ public struct ChatView: View {
         showOtherSessionRecordingAlert = false
         showSendQueuedNowConfirmAlert = false
         queuedItemToSendNow = nil
+        pendingCrossModelCompact = nil
         showAutoPermissionConfirm = false
 
         viewModel.closeMarkdownViewer()

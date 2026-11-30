@@ -168,6 +168,34 @@ async function sendMessage(options = null) {
     return;
   }
 
+  // Guardrail: prevent accidental cross-model /compact (especially Gemini -> Claude) on a heavy session,
+  // which causes 0% prompt cache hit and can burn an entire 5h Claude quota in a single compaction step.
+  const isCompactSend = slashSelected.some(s => String(s?.name || s || "").toLowerCase() === "compact")
+    || /^\/compact(\s|$)/i.test(text);
+  if (isCompactSend && activeCascadeId && typeof activeModel === "string" && activeModel) {
+    const confirmed = window.__sessionConfirmedModels?.[activeCascadeId];
+    if (confirmed && confirmed.id && confirmed.id !== activeModel) {
+      const isClaudeStr = (m) => /claude|opus|sonnet|haiku|anthropic/i.test(String(m || ""));
+      const origIsClaude = isClaudeStr(confirmed.id) || isClaudeStr(confirmed.name);
+      const targetIsClaude = isClaudeStr(activeModel);
+      const usedTok = Number(confirmed.usedTokens || 0);
+      const shouldWarn = (origIsClaude !== targetIsClaude) && (targetIsClaude || usedTok >= 60000);
+      if (shouldWarn) {
+        const tokText = usedTok >= 1000 ? `（约 ${Math.round(usedTok / 1000)}K tokens）` : "";
+        const msg = `跨模型压缩风险提示：\n\n当前会话历史${tokText}由 ${confirmed.name || confirmed.id} 生成。直接切到 ${activeModel} 执行 /compact 会导致 0% 缓存命中，可能单次耗尽大量额度。\n\n点击「确定」将自动切回原模型先完成 /compact 压缩；点击「取消」则中止本次发送。`;
+        if (confirm(msg)) {
+          if (typeof syncActiveModel === "function") {
+            syncActiveModel(confirmed.id);
+          } else {
+            activeModel = confirmed.id;
+          }
+        } else {
+          return;
+        }
+      }
+    }
+  }
+
   isSendingMessage = true;
   const isRunning = isCascadeRunning(activeCascadeId);
 

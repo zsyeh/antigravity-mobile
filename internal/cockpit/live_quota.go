@@ -111,6 +111,7 @@ func FetchLiveQuota(client *http.Client, baseURL, token string) (*AccountQuota, 
 	// we still return the account, with 5h values derived from model quotas.
 	hasDedicatedArgonBucket := false
 	argonMergedInGeminiGroup := false
+	has3pSummary := false
 	sumBody, sumErr := lsCall(client, baseURL, token, "RetrieveUserQuotaSummary")
 	if sumErr == nil {
 		var qs struct {
@@ -138,8 +139,10 @@ func FetchLiveQuota(client *http.Client, baseURL, token string) (*AccountQuota, 
 						groupHasGemini = true
 						acc.GeminiWeekly = makeMetric(b.RemainingFraction, b.ResetTime)
 					case "3p-5h", "claude-5h", "claude_5h":
+						has3pSummary = true
 						acc.Claude5h = makeMetric(b.RemainingFraction, b.ResetTime)
 					case "3p-weekly", "claude-weekly", "claude_weekly":
+						has3pSummary = true
 						acc.ClaudeWeekly = makeMetric(b.RemainingFraction, b.ResetTime)
 					default:
 						if isArgonModelOrBucket(b.BucketID) && b.RemainingFraction != nil {
@@ -164,7 +167,7 @@ func FetchLiveQuota(client *http.Client, baseURL, token string) (*AccountQuota, 
 				}
 				l := strings.ToLower(m.Label)
 				switch {
-				case acc.ClaudeWeekly == nil && (strings.Contains(l, "claude") || strings.Contains(l, "gpt")):
+				case !has3pSummary && acc.ClaudeWeekly == nil && (strings.Contains(l, "claude") || strings.Contains(l, "gpt")):
 					acc.ClaudeWeekly = makeMetric(m.QuotaInfo.RemainingFraction, m.QuotaInfo.ResetTime)
 				case acc.GeminiWeekly == nil && strings.Contains(l, "gemini") && !isArgonModelOrBucket(l):
 					acc.GeminiWeekly = makeMetric(m.QuotaInfo.RemainingFraction, m.QuotaInfo.ResetTime)
@@ -172,14 +175,14 @@ func FetchLiveQuota(client *http.Client, baseURL, token string) (*AccountQuota, 
 			}
 		}
 	} else {
-		if acc.Gemini5h == nil || acc.Claude5h == nil {
+		if acc.Gemini5h == nil || (!has3pSummary && acc.Claude5h == nil) {
 			for _, m := range us.UserStatus.CascadeModelConfigData.ClientModelConfigs {
 				if m.QuotaInfo.RemainingFraction == nil {
 					continue
 				}
 				l := strings.ToLower(m.Label)
 				switch {
-				case acc.Claude5h == nil && (strings.Contains(l, "claude") || strings.Contains(l, "gpt")):
+				case !has3pSummary && acc.Claude5h == nil && (strings.Contains(l, "claude") || strings.Contains(l, "gpt")):
 					acc.Claude5h = makeMetric(m.QuotaInfo.RemainingFraction, m.QuotaInfo.ResetTime)
 				case acc.Gemini5h == nil && strings.Contains(l, "gemini") && !isArgonModelOrBucket(l):
 					acc.Gemini5h = makeMetric(m.QuotaInfo.RemainingFraction, m.QuotaInfo.ResetTime)
@@ -247,7 +250,11 @@ func liveQuotaContradictsStatus(acc *AccountQuota, models []struct {
 		l := strings.ToLower(m.Label + " " + m.ModelID)
 		switch {
 		case strings.Contains(l, "claude"):
-			if checkPool(*m.QuotaInfo.RemainingFraction, acc.Claude5h, acc.ClaudeWeekly) {
+			// Upstream GetUserStatus / fetchAvailableModels frequently reports a constant 1.0
+			// on Claude model-level quotaInfo even when 3p-5h or 3p-weekly is 0%. Only compare
+			// when the model-level reading is meaningfully below 1.0.
+			if *m.QuotaInfo.RemainingFraction < 0.999 &&
+				checkPool(*m.QuotaInfo.RemainingFraction, acc.Claude5h, acc.ClaudeWeekly) {
 				return true
 			}
 		case strings.Contains(l, "gemini") && !isArgonModelOrBucket(l):
@@ -346,6 +353,9 @@ func BuildQuotaResponse(live *AccountQuota, liveEmail string) (*CockpitQuotaResp
 				merged.Gemini4Argon = nil
 			}
 			merged.UpdatedAt = live.UpdatedAt
+			if live.UpdatedAt > out.UpdatedAt {
+				out.UpdatedAt = live.UpdatedAt
+			}
 			out.CurrentAccount = &merged
 			for i := range out.Accounts {
 				if out.Accounts[i].ID == merged.ID {

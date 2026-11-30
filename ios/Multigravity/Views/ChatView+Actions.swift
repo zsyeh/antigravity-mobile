@@ -39,6 +39,20 @@ extension ChatView {
         // Files are uploaded in the background; wait until they have all reached the gateway.
         guard files.allSatisfy({ $0.isUploaded }) else { return }
         guard viewModel.settings.serverURL != nil else { return }
+        if let warning = viewModel.detectCrossModelCompactRisk(text: text, slashCommands: slashes.map(\.name)) {
+            UIImpactFeedbackGenerator(style: .medium).impactOccurred()
+            isInputFocused = false
+            pendingCrossModelCompact = PendingCrossModelCompact(
+                warning: warning,
+                isQuickCompact: false,
+                text: text,
+                images: images,
+                files: files,
+                slashCommands: slashes,
+                contextItems: contextItems
+            )
+            return
+        }
         scrollHUD.hasUserInteracted = false
         viewModel.clearCurrentDraftForSubmission()
         Task {
@@ -49,6 +63,51 @@ extension ChatView {
                 slashCommands: slashes.map(\.name),
                 slashOptions: slashes,
                 contextItems: contextItems,
+                clearsDraft: true
+            )
+        }
+    }
+
+    func requestCompactCommand() {
+        if let warning = viewModel.detectCrossModelCompactRisk(text: "", slashCommands: ["compact"]) {
+            UIImpactFeedbackGenerator(style: .medium).impactOccurred()
+            isInputFocused = false
+            pendingCrossModelCompact = PendingCrossModelCompact(
+                warning: warning,
+                isQuickCompact: true,
+                text: "",
+                images: [],
+                files: [],
+                slashCommands: [],
+                contextItems: []
+            )
+            return
+        }
+        Task {
+            _ = await viewModel.sendCompactCommand()
+        }
+    }
+
+    func executePendingCrossModelCompact(_ pending: PendingCrossModelCompact, useOriginalModel: Bool) {
+        if useOriginalModel {
+            viewModel.selectModel(pending.warning.originalModelID)
+        }
+        if pending.isQuickCompact {
+            Task {
+                _ = await viewModel.sendCompactCommand()
+            }
+            return
+        }
+        scrollHUD.hasUserInteracted = false
+        viewModel.clearCurrentDraftForSubmission()
+        Task {
+            _ = await viewModel.sendMessage(
+                text: pending.text,
+                images: pending.images,
+                files: pending.files,
+                slashCommands: pending.slashCommands.map(\.name),
+                slashOptions: pending.slashCommands,
+                contextItems: pending.contextItems,
                 clearsDraft: true
             )
         }

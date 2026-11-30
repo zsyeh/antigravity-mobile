@@ -88,8 +88,11 @@ extension ChatViewModel {
         ModelCatalogStore.shared.updateDesktopActiveModel(payload.desktopActiveModel, name: payload.desktopActiveModelName)
         let isDraft = self.isDraftConversation
         let hasSessionModel = payload.activeModel?.isEmpty == false
-        if hasSessionModel && !self.hasResolvedSessionModel {
-            self.hasResolvedSessionModel = true
+        if hasSessionModel {
+            if !self.hasResolvedSessionModel {
+                self.hasResolvedSessionModel = true
+            }
+            self.recordConfirmedServerModel(payload.activeModel, name: payload.activeModelName)
         }
         let alignedModel = hasSessionModel
             ? payload.activeModel
@@ -306,6 +309,7 @@ extension ChatViewModel {
         
         let previouslyRunning = self.isRunning
         let wasAwaiting = self.isAwaitingResponse
+        let previouslyHadError = self.hasError
         let lastUserIdx = self.messages.lastIndex(where: { $0.isUser }) ?? -1
         let latestTurn = lastUserIdx >= 0 ? self.messages.suffix(from: lastUserIdx + 1) : self.messages[...]
         let latestEndedInError = latestTurn.last?.isError == true
@@ -381,6 +385,17 @@ extension ChatViewModel {
             }
         }
         
+        let finishedTurn = (previouslyRunning || wasAwaiting) && !self.isRunning && !self.isAwaitingResponse
+        let newlyErrored = isStreamError && !previouslyHadError
+        if finishedTurn || newlyErrored {
+            let errLower = (self.trajectoryErrorMessage ?? "").lowercased()
+            let isRateLimited = self.contextMeter?.errorKind == "rate_limited"
+                || errLower.contains("429")
+                || errLower.contains("resource_exhausted")
+                || errLower.contains("third-party quota")
+                || errLower.contains("quota")
+            NotificationCenter.default.post(name: .quotaRefreshRequested, object: isRateLimited)
+        }
         
         if self.isRunning {
             if let pi = payload.pendingInteraction, self.pendingInteraction != pi {

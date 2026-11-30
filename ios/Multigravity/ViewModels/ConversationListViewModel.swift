@@ -253,6 +253,22 @@ public final class ConversationListViewModel {
         }
         
         NotificationCenter.default.addObserver(
+            forName: .quotaRefreshRequested,
+            object: nil,
+            queue: .main
+        ) { [weak self] notif in
+            let urgent = (notif.object as? Bool) == true
+            Task { @MainActor [weak self] in
+                guard let self else { return }
+                let minGap: TimeInterval = urgent ? 5 : 20
+                if Date().timeIntervalSince(self.lastQuotaFetchTime) < minGap && self.quotaResponse != nil {
+                    return
+                }
+                await self.fetchQuotas(force: true)
+            }
+        }
+
+        NotificationCenter.default.addObserver(
             forName: .conversationDraftChanged,
             object: nil,
             queue: .main
@@ -1230,7 +1246,7 @@ public final class ConversationListViewModel {
     
     private var lastQuotaFetchTime: Date = .distantPast
     private var lastObservedAccountEmail: String? = nil
-    private let quotaRefreshInterval: TimeInterval = 300 // 5 minutes
+    private let quotaRefreshInterval: TimeInterval = 60 // 1 minute
 
     @MainActor
     private func observeQuotaAccountChange(_ response: CockpitQuotaResponse?, baseURL: URL) {
@@ -1323,10 +1339,15 @@ public final class ConversationListViewModel {
     public func refreshCockpitQuotas() async throws {
         guard let url = settings.serverURL else { return }
         let initialUpdatedAt = self.quotaResponse?.updatedAt ?? 0
+        let initialAccountUpdatedAt = self.quotaResponse?.currentAccount?.updatedAt ?? 0
+        let isFresher: (CockpitQuotaResponse) -> Bool = { res in
+            res.updatedAt > initialUpdatedAt
+                || (res.currentAccount?.updatedAt ?? 0) > initialAccountUpdatedAt
+        }
         
         // 1. Trigger refresh on gateway (gateway will wait up to 10s for updates)
         let directRes = try? await apiClient.refreshCockpitQuotas(baseURL: url)
-        if let direct = directRes, direct.updatedAt > initialUpdatedAt {
+        if let direct = directRes, isFresher(direct) {
             self.quotaResponse = direct
             self.lastQuotaFetchTime = Date()
             publishQuotaToWidget()
@@ -1338,7 +1359,7 @@ public final class ConversationListViewModel {
         while Date().timeIntervalSince(startTime) < 90 {
             try await Task.sleep(nanoseconds: 1_500_000_000)
             if let res = try? await apiClient.fetchCockpitQuotas(baseURL: url) {
-                if res.updatedAt > initialUpdatedAt {
+                if isFresher(res) {
                     self.quotaResponse = res
                     self.lastQuotaFetchTime = Date()
                     publishQuotaToWidget()

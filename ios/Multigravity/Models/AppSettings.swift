@@ -46,6 +46,9 @@ public struct NotificationSoundOption: Identifiable, Hashable, Sendable {
 
 extension Notification.Name {
     public static let networkRoutingPreferenceChanged = Notification.Name("antigravity.network_routing_preference_changed")
+    /// Posted when chat/model-picker events want an immediate or debounced quota refresh.
+    /// `object` may be `Bool` (`true` = bypass throttle after 429/failure, `false`/nil = light debounced refresh).
+    public static let quotaRefreshRequested = Notification.Name("antigravity.quota_refresh_requested")
 }
 
 @Observable

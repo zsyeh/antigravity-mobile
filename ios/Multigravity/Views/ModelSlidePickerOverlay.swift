@@ -382,28 +382,44 @@ public final class ModelPickerQuotaCache {
         return weekly ? acc.geminiWeekly : (acc.gemini5h ?? acc.geminiWeekly)
     }
 
+    public struct QuotaBadgeInfo: Sendable, Equatable {
+        public let percent: Double
+        public let isShortWindowExhausted: Bool
+    }
+
+    private func resolvedBuckets(for row: ModelPickerRow, in acc: CockpitAccountQuota) -> (short: CockpitQuotaBucket?, weekly: CockpitQuotaBucket?) {
+        switch row.providerKind {
+        case .claude:
+            return (acc.claude5h, acc.claudeWeekly)
+        case .gemini:
+            return (Self.geminiBucket(for: row, in: acc, weekly: false), Self.geminiBucket(for: row, in: acc, weekly: true))
+        case .orchestrator:
+            if Self.usesClaudeQuotaPool(for: row) {
+                return (acc.claude5h, acc.claudeWeekly)
+            }
+            return (Self.geminiBucket(for: row, in: acc, weekly: false), Self.geminiBucket(for: row, in: acc, weekly: true))
+        case .other:
+            return (nil, nil)
+        }
+    }
+
+    /// 返回模型选择器行内余量徽标；即使偏好显示 Weekly，若对应 5h 窗口已耗尽（≤0.5%），仍显式提示 5h 0% 以免误选报 429。
+    public func quotaBadge(for row: ModelPickerRow, weekly: Bool) -> QuotaBadgeInfo? {
+        guard let acc = account else { return nil }
+        let pair = resolvedBuckets(for: row, in: acc)
+        if let shortPct = pair.short?.remainingPercent, shortPct.isFinite, shortPct <= 0.5 {
+            return QuotaBadgeInfo(percent: 0, isShortWindowExhausted: weekly)
+        }
+        let bucket = weekly ? (pair.weekly ?? pair.short) : (pair.short ?? pair.weekly)
+        guard let pct = bucket?.remainingPercent, pct.isFinite else { return nil }
+        return QuotaBadgeInfo(percent: min(100, max(0, pct)), isShortWindowExhausted: false)
+    }
+
     /// 返回该行对应额度池剩余百分比（0...100）；无数据或无法归属时返回 nil。
     /// Claude 及由 Claude 驱动的 Orchestrator（如 Orch Opus / Sonnet）归 Claude 池；
     /// 其余 Gemini / Orchestrator 归 Gemini 池（Argon 若网关单独下发则用 Argon 桶）。
     public func remainingPercent(for row: ModelPickerRow, weekly: Bool) -> Double? {
-        guard let acc = account else { return nil }
-        let bucket: CockpitQuotaBucket?
-        switch row.providerKind {
-        case .claude:
-            bucket = weekly ? acc.claudeWeekly : (acc.claude5h ?? acc.claudeWeekly)
-        case .gemini:
-            bucket = Self.geminiBucket(for: row, in: acc, weekly: weekly)
-        case .orchestrator:
-            if Self.usesClaudeQuotaPool(for: row) {
-                bucket = weekly ? acc.claudeWeekly : (acc.claude5h ?? acc.claudeWeekly)
-            } else {
-                bucket = Self.geminiBucket(for: row, in: acc, weekly: weekly)
-            }
-        case .other:
-            bucket = nil
-        }
-        guard let pct = bucket?.remainingPercent, pct.isFinite else { return nil }
-        return min(100, max(0, pct))
+        quotaBadge(for: row, weekly: weekly)?.percent
     }
 }
 
@@ -435,10 +451,10 @@ public struct ModelSlidePickerOverlay: View {
         kind.accentColor
     }
 
-    private func quotaPercent(for row: ModelPickerRow) -> Double? {
+    private func quotaBadge(for row: ModelPickerRow) -> ModelPickerQuotaCache.QuotaBadgeInfo? {
         let settings = AppSettings.shared
         guard settings.modelPickerQuotaEnabled else { return nil }
-        return ModelPickerQuotaCache.shared.remainingPercent(for: row, weekly: settings.modelPickerQuotaWeekly)
+        return ModelPickerQuotaCache.shared.quotaBadge(for: row, weekly: settings.modelPickerQuotaWeekly)
     }
 
     public var body: some View {
@@ -540,9 +556,11 @@ public struct ModelSlidePickerOverlay: View {
                             .lineLimit(1)
                             .minimumScaleFactor(0.8)
                         Spacer(minLength: 4)
-                        if let pct = quotaPercent(for: row) {
-                            let pctColor = pct < 20 ? Color.red : rowColor
-                            Text("\(Int(pct.rounded()))%")
+                        if let badge = quotaBadge(for: row) {
+                            let pct = badge.percent
+                            let pctColor = (badge.isShortWindowExhausted || pct < 20) ? Color.red : rowColor
+                            let labelText = badge.isShortWindowExhausted ? "5h 0%" : "\(Int(pct.rounded()))%"
+                            Text(labelText)
                                 .font(.system(size: 10.5, weight: .semibold).monospacedDigit())
                                 .foregroundColor(pctColor.opacity(isHovered || isCurrentActive ? 1.0 : 0.85))
                                 .lineLimit(1)

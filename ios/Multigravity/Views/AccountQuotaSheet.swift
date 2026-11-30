@@ -365,8 +365,9 @@ public struct AccountQuotaSheet: View {
                                 }
                             }
                             
-                            if let updated = quotaResponse?.updatedAt, updated > 0 {
-                                let date = Date(timeIntervalSince1970: Double(updated) / 1000.0)
+                            let latestUpdated = max(quotaResponse?.updatedAt ?? 0, currentAccount?.updatedAt ?? 0)
+                            if latestUpdated > 0 {
+                                let date = Date(timeIntervalSince1970: Double(latestUpdated) / 1000.0)
                                 let timeStr = date.formatted(date: .omitted, time: .standard)
                                 Text("配额数据更新于 \(timeStr)")
                                     .font(.system(size: 11))
@@ -512,7 +513,9 @@ public struct AccountQuotaSheet: View {
             }
             .onChange(of: scenePhase) { _, newPhase in
                 if newPhase == .active {
-                    if selectedTab == 1 {
+                    if selectedTab == 0 {
+                        Task { await onAppearFetch?() }
+                    } else if selectedTab == 1 {
                         Task { await onLoadTokenHistory?(false) }
                     } else if selectedTab == 2 {
                         Task { await loadAnalytics(range: analyticsRange, silent: true) }
@@ -520,7 +523,9 @@ public struct AccountQuotaSheet: View {
                 }
             }
             .onReceive(NotificationCenter.default.publisher(for: UIApplication.didBecomeActiveNotification)) { _ in
-                if selectedTab == 1 {
+                if selectedTab == 0 {
+                    Task { await onAppearFetch?() }
+                } else if selectedTab == 1 {
                     Task { await onLoadTokenHistory?(false) }
                 } else if selectedTab == 2 {
                     Task { await loadAnalytics(range: analyticsRange, silent: true) }

@@ -88,6 +88,8 @@ type QuotaAlertConfig struct {
 	// Lang optionally overrides the active UI language ("zh", "en", "ja"); defaults to i18n.GetLang.
 	Lang         func() string
 	PollInterval time.Duration
+	// TriggerCh optionally wakes the alerter loop immediately (e.g. after a 429 or task failure).
+	TriggerCh    <-chan struct{}
 	Notify       func(QuotaAlert)
 	OnSnapshot   func(q *CockpitQuotaResponse, liveEmail string)
 	Now          func() time.Time
@@ -520,12 +522,21 @@ func (a *quotaAlerter) Observe(q *CockpitQuotaResponse, liveEmail string) {
 			}
 		}
 
-		// 4. 异常骤降 / 空闲期静默掉额检测（同池本轮已触发低水位时不再重复叠加推送）
+		// 4. 异常骤降 / 空闲期静默掉额检测（同池本轮或近 15m 内已触发低水位告警、或本帧并未继续掉额时不再重复叠加推送）
 		if !a.cfg.DisableAnomaly && tr.hasPrev && !lowTriggeredThisTick {
 			idleConfirmed := hostIdleOK &&
 				!hostIdleSince.IsZero() &&
 				now.Sub(hostIdleSince) >= idleGraceDuration &&
 				!tr.prevAt.Before(hostIdleSince.Add(idleSampleMargin))
+
+			lowRecentlyFired := false
+			if level != "" {
+				if st, ok := a.state[cycleKey]; ok && st.Level != "" && st.FiredAt > 0 {
+					if now.Sub(time.Unix(st.FiredAt, 0)) <= anomalyRapidWindow {
+						lowRecentlyFired = true
+					}
+				}
+			}
 
 			if idleConfirmed && tr.prevFrac-frac >= spec.idleDropMin {
 				anomalyKey := acc.ID + "|anomaly|idle|" + spec.id
@@ -540,19 +551,21 @@ func (a *quotaAlerter) Observe(q *CockpitQuotaResponse, liveEmail string) {
 						resetRaw:   m.ResetTime,
 					})
 				}
-			} else if peak, ok := recentCyclePeak(tr.samples, capturedAt, anomalyRapidWindow); ok {
-				if peak.fraction-frac >= spec.rapidDropMin {
-					anomalyKey := acc.ID + "|anomaly|rapid|" + spec.id
-					if !a.inCooldown(anomalyKey, now, anomalyCooldown) {
-						rapidHits = append(rapidHits, anomalyHit{
-							spec:       spec,
-							kind:       "rapid",
-							anomalyKey: anomalyKey,
-							fromFrac:   peak.fraction,
-							toFrac:     frac,
-							span:       capturedAt.Sub(peak.at),
-							resetRaw:   m.ResetTime,
-						})
+			} else if !lowRecentlyFired && tr.prevFrac-frac > 0.001 {
+				if peak, ok := recentCyclePeak(tr.samples, capturedAt, anomalyRapidWindow); ok {
+					if peak.fraction-frac >= spec.rapidDropMin {
+						anomalyKey := acc.ID + "|anomaly|rapid|" + spec.id
+						if !a.inCooldown(anomalyKey, now, anomalyCooldown) {
+							rapidHits = append(rapidHits, anomalyHit{
+								spec:       spec,
+								kind:       "rapid",
+								anomalyKey: anomalyKey,
+								fromFrac:   peak.fraction,
+								toFrac:     frac,
+								span:       capturedAt.Sub(peak.at),
+								resetRaw:   m.ResetTime,
+							})
+						}
 					}
 				}
 			}
@@ -1146,6 +1159,8 @@ func StartQuotaAlerter(ctx context.Context, cfg QuotaAlertConfig) {
 			case <-ctx.Done():
 				return
 			case <-t.C:
+				observe()
+			case <-a.cfg.TriggerCh:
 				observe()
 			}
 		}

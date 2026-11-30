@@ -66,9 +66,9 @@ nonisolated struct QuotaTimelineProvider: TimelineProvider {
         let nextRefresh = Calendar.current.date(byAdding: .minute, value: 20, to: now)
             ?? now.addingTimeInterval(20 * 60)
 
-        // Synchronous <1ms fast-path: whenever the main app or a recent refresh synced within 15 minutes,
+        // Synchronous <1ms fast-path: whenever the main app or a recent refresh synced within 5 minutes,
         // deliver the timeline immediately without spawning async tasks or waiting on network I/O.
-        if let cachedQuota, now.timeIntervalSince(cachedQuota.syncedAt) < 15 * 60 {
+        if let cachedQuota, now.timeIntervalSince(cachedQuota.syncedAt) < 5 * 60 {
             let entry = QuotaWidgetEntry(
                 date: now,
                 snapshot: cachedQuota,

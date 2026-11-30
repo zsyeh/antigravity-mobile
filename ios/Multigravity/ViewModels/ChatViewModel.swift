@@ -575,8 +575,77 @@ public final class ChatViewModel {
     
     /// 网关给出的模型完整展示名（如 "Gemini 3.8 Flash (High)"）；为空时界面回退到由 id 推断的名称。
     public var activeModelName: String? = nil
+    /// 服务端最近一次确认的本会话实际运行模型（不受本地手动切换影响，用于检测跨模型 /compact 缓存失配风险）。
+    public var lastConfirmedServerModel: String? = nil
+    public var lastConfirmedServerModelName: String? = nil
     /// 会话发起时间（ISO-8601），用于长图分享等场景。
     public var startedAt: String? = nil
+
+    public struct CrossModelCompactWarning: Equatable, Sendable {
+        public let originalModelID: String
+        public let originalModelDisplayName: String
+        public let targetModelID: String
+        public let targetModelDisplayName: String
+        public let usedTokens: Int64
+        public let isSwitchingToClaude: Bool
+    }
+
+    @MainActor
+    public func recordConfirmedServerModel(_ raw: String?, name: String? = nil) {
+        guard let raw = raw?.trimmingCharacters(in: .whitespacesAndNewlines), !raw.isEmpty else { return }
+        let resolved = ModelDefaultsLogic.resolveActive(
+            raw: raw,
+            current: lastConfirmedServerModel ?? activeModel,
+            geminiDefault: settings.favoriteModel1,
+            claudeDefault: settings.favoriteModel2
+        )
+        if lastConfirmedServerModel != resolved {
+            lastConfirmedServerModel = resolved
+        }
+        if let n = name?.trimmingCharacters(in: .whitespacesAndNewlines), !n.isEmpty {
+            lastConfirmedServerModelName = n
+        }
+    }
+
+    /// 检测是否在长会话上跨模型家族（尤其是 Gemini -> Claude）直接执行 /compact。
+    /// 跨模型 /compact 会导致原模型 Prompt Cache 完全失效（0% 命中），单次压缩即可耗尽 Claude 5h 额度。
+    @MainActor
+    public func detectCrossModelCompactRisk(text: String, slashCommands: [String]) -> CrossModelCompactWarning? {
+        guard !isDraftConversation, !cascadeId.isEmpty else { return nil }
+        let trimmed = text.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+        let isCompactSlash = slashCommands.contains { $0.trimmingCharacters(in: .whitespacesAndNewlines).lowercased() == "compact" }
+        let isTypedCompact = trimmed == "/compact" || trimmed.hasPrefix("/compact ") || trimmed.hasPrefix("/compact\n")
+        guard isCompactSlash || isTypedCompact else { return nil }
+
+        guard let origID = lastConfirmedServerModel, !origID.isEmpty else { return nil }
+        let targetID = activeModel
+        guard origID != targetID else { return nil }
+
+        let origIsClaude = ModelDefaultsLogic.isClaude(origID)
+        let targetIsClaude = ModelDefaultsLogic.isClaude(targetID)
+        guard origIsClaude != targetIsClaude else { return nil }
+
+        let usedTokens = contextMeter?.usedTokens ?? 0
+        let hasMeaningfulHistory = usedTokens >= 15_000 || stepCount >= 4 || messages.count >= 4
+        if targetIsClaude {
+            guard hasMeaningfulHistory else { return nil }
+        } else {
+            guard usedTokens >= 60_000 else { return nil }
+        }
+
+        let origDisplay = lastConfirmedServerModelName?.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty == false
+            ? lastConfirmedServerModelName!
+            : ModelCatalogStore.shared.compactDisplayName(forID: origID)
+        let targetDisplay = ModelCatalogStore.shared.compactDisplayName(forID: targetID)
+        return CrossModelCompactWarning(
+            originalModelID: origID,
+            originalModelDisplayName: origDisplay,
+            targetModelID: targetID,
+            targetModelDisplayName: targetDisplay,
+            usedTokens: usedTokens,
+            isSwitchingToClaude: targetIsClaude
+        )
+    }
 
     public var isClaudeActive: Bool {
         ModelDefaultsLogic.isClaude(activeModel)
@@ -1090,6 +1159,7 @@ public final class ChatViewModel {
             let hasSessionModel = result.activeModel?.isEmpty == false
             if hasSessionModel {
                 self.hasResolvedSessionModel = true
+                self.recordConfirmedServerModel(result.activeModel, name: result.activeModelName)
             }
             let alignedModel = hasSessionModel
                 ? result.activeModel

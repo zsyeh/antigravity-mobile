@@ -738,6 +738,7 @@ func GetQuotas(activeEmails ...string) (*CockpitQuotaResponse, error) {
 
 				isFree := item.SubscriptionTier == "FREE"
 				hasDedicatedArgonBucket := false
+				has3pSummary := false
 				hasCacheModels = len(cp.Payload.Models) > 0
 
 				// 2. Check QuotaSummary buckets first
@@ -754,10 +755,12 @@ func GetQuotas(activeEmails ...string) (*CockpitQuotaResponse, error) {
 							groupHasGemini = true
 							item.GeminiWeekly = makeMetric(b.RemainingFraction, b.ResetTime)
 						case "3p-5h", "claude-5h", "claude_5h":
+							has3pSummary = true
 							if !isFree {
 								item.Claude5h = makeMetric(b.RemainingFraction, b.ResetTime)
 							}
 						case "3p-weekly", "claude-weekly", "claude_weekly":
+							has3pSummary = true
 							item.ClaudeWeekly = makeMetric(b.RemainingFraction, b.ResetTime)
 						default:
 							if item.Gemini4Argon == nil && isArgonModelOrBucket(b.BucketID) && b.RemainingFraction != nil {
@@ -776,7 +779,7 @@ func GetQuotas(activeEmails ...string) (*CockpitQuotaResponse, error) {
 					// Free accounts strictly only have Weekly quotas, no 5h rolling window
 					item.Claude5h = nil
 					item.Gemini5h = nil
-					if item.ClaudeWeekly == nil {
+					if !has3pSummary && item.ClaudeWeekly == nil {
 						for _, k := range []string{"claude-opus-5-5-high", "claude-sonnet-5-5-high", "claude-opus-4-6-thinking", "claude-sonnet-4-6"} {
 							if m, ok := cp.Payload.Models[k]; ok && m.QuotaInfo.RemainingFraction != nil {
 								item.ClaudeWeekly = makeMetric(m.QuotaInfo.RemainingFraction, m.QuotaInfo.ResetTime)
@@ -811,7 +814,7 @@ func GetQuotas(activeEmails ...string) (*CockpitQuotaResponse, error) {
 						}
 					}
 				} else {
-					if item.Claude5h == nil {
+					if !has3pSummary && item.Claude5h == nil {
 						for _, k := range []string{"claude-opus-5-5-high", "claude-sonnet-5-5-high", "claude-opus-4-6-thinking", "claude-sonnet-4-6"} {
 							if m, ok := cp.Payload.Models[k]; ok && m.QuotaInfo.RemainingFraction != nil {
 								item.Claude5h = makeMetric(m.QuotaInfo.RemainingFraction, m.QuotaInfo.ResetTime)

@@ -834,12 +834,39 @@ func runGatewayServerOnce(mode gatewayMode, args []string) string {
 			email, _, _ := p.GetActiveUserStatus()
 			return email
 		}
-		const liveAlertPollEvery = 5 * time.Minute
+		const liveAlertPollEvery = 90 * time.Second
+		const liveAlertTriggerMinGap = 10 * time.Second
+		var liveFetchMu sync.Mutex
 		var lastLiveFetch time.Time
+		var forceLivePending bool
+		quotaRefreshTrigger := make(chan struct{}, 1)
+		requestLiveQuotaRefresh := func(triggerRemote bool) {
+			liveFetchMu.Lock()
+			forceLivePending = true
+			liveFetchMu.Unlock()
+			select {
+			case quotaRefreshTrigger <- struct{}{}:
+			default:
+			}
+			if triggerRemote && cockpit.IsCockpitInstalled() {
+				go func() { _ = cockpit.TriggerRefresh(false) }()
+			}
+		}
+		alertCfg.TriggerCh = quotaRefreshTrigger
 		alertCfg.FetchQuota = func() (*cockpit.CockpitQuotaResponse, string, error) {
 			now := time.Now()
-			if lastLiveFetch.IsZero() || now.Sub(lastLiveFetch) >= liveAlertPollEvery {
+			liveFetchMu.Lock()
+			forced := forceLivePending
+			shouldFetchLive := lastLiveFetch.IsZero() ||
+				now.Sub(lastLiveFetch) >= liveAlertPollEvery ||
+				(forced && now.Sub(lastLiveFetch) >= liveAlertTriggerMinGap)
+			if shouldFetchLive {
 				lastLiveFetch = now
+				forceLivePending = false
+			}
+			liveFetchMu.Unlock()
+
+			if shouldFetchLive {
 				var live *cockpit.AccountQuota
 				var liveEmail string
 				if port, token := p.ActiveUpstream(); port > 0 {
@@ -863,6 +890,9 @@ func runGatewayServerOnce(mode gatewayMode, args []string) string {
 		}
 		if watcher != nil {
 			alertCfg.HostIdleSince = watcher.IdleSince
+			watcher.SetOnTaskTerminal(func(_ string, failed bool) {
+				requestLiveQuotaRefresh(failed)
+			})
 		}
 		alertCfg.Notify = func(a cockpit.QuotaAlert) {
 			if !pushAlertsEnabled || notif == nil {

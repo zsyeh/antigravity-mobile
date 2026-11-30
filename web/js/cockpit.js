@@ -89,10 +89,14 @@ async function fetchCockpitQuotas(isManual = false) {
   try {
     if (isManual) {
       const initialUpdatedAt = currentCockpitQuotas?.updated_at || 0;
+      const initialAccUpdatedAt = currentCockpitQuotas?.current_account?.updated_at || 0;
+      const isFresherQuota = (d) => Boolean(
+        d && ((d.updated_at || 0) > initialUpdatedAt || (d.current_account?.updated_at || 0) > initialAccUpdatedAt)
+      );
       const refreshResp = await fetch("/api/v1/cockpit/refresh", { method: "POST" }).catch(() => null);
       if (refreshResp && refreshResp.ok) {
         const directData = await refreshResp.json().catch(() => null);
-        if (directData && directData.updated_at > initialUpdatedAt) {
+        if (isFresherQuota(directData)) {
           currentCockpitQuotas = directData;
           observeCockpitAccountChange(directData);
           renderQuotaStatusBar(directData);
@@ -107,7 +111,7 @@ async function fetchCockpitQuotas(isManual = false) {
         const pResp = await fetch("/api/v1/cockpit/quotas").catch(() => null);
         if (pResp && pResp.ok) {
           const pData = await pResp.json().catch(() => null);
-          if (pData && pData.updated_at > initialUpdatedAt) {
+          if (isFresherQuota(pData)) {
             currentCockpitQuotas = pData;
             observeCockpitAccountChange(pData);
             renderQuotaStatusBar(pData);
@@ -529,9 +533,10 @@ function renderQuotaSheet(data) {
   if (!data) return;
 
   const footerEl = document.getElementById("quota-footer");
-  if (footerEl && data.updated_at) {
+  const latestUpdated = Math.max(data.updated_at || 0, data.current_account?.updated_at || 0);
+  if (footerEl && latestUpdated > 0) {
     const updatedLabel = typeof t === "function" ? t("配额数据更新于") : "配额数据更新于";
-    footerEl.textContent = `${updatedLabel} ${new Date(data.updated_at).toLocaleTimeString()}`;
+    footerEl.textContent = `${updatedLabel} ${new Date(latestUpdated).toLocaleTimeString()}`;
   }
 
   const autoBtn = document.getElementById("btn-quota-auto-tightest");
@@ -767,9 +772,8 @@ function openQuotaSheet(initialTab) {
     }
     if (currentCockpitQuotas) {
       renderQuotaSheet(currentCockpitQuotas);
-    } else {
-      fetchCockpitQuotas();
     }
+    fetchCockpitQuotas();
     if (isTokenHistoryTabVisible()) {
       refreshTokenHistoryIfStale();
     }
@@ -838,7 +842,7 @@ function initQuotaModule() {
   fetchGlobalBackgroundTasksBar();
   initQuotaTabs();
 
-  // Periodic poll every 5 minutes (300,000 ms) while app is open
+  // Periodic poll every 60 seconds while app is open
   setInterval(() => {
     if (document.visibilityState === "visible") {
       fetchCockpitQuotas();
@@ -846,11 +850,14 @@ function initQuotaModule() {
         refreshTokenHistoryIfStale();
       }
     }
-  }, 5 * 60 * 1000);
+  }, 60 * 1000);
 
   document.addEventListener("visibilitychange", () => {
-    if (document.visibilityState === "visible" && isTokenHistoryTabVisible()) {
-      refreshTokenHistoryIfStale();
+    if (document.visibilityState === "visible") {
+      fetchCockpitQuotas();
+      if (isTokenHistoryTabVisible()) {
+        refreshTokenHistoryIfStale();
+      }
     }
   });
 

@@ -1519,12 +1519,26 @@ async function connectStreamWs(cascadeId) {
         setLiveTextTranslations(cascadeId, data.liveTextTranslations || null);
 
         const alignedModel = data.desktopActiveModel || data.activeModel;
+        if (data.activeModel) {
+          window.__sessionConfirmedModels = window.__sessionConfirmedModels || {};
+          window.__sessionConfirmedModels[cascadeId] = {
+            id: data.activeModel,
+            name: data.activeModelName || data.activeModel,
+            usedTokens: data.contextMeter?.usedTokens || 0
+          };
+        }
         if (alignedModel) {
           syncActiveModel(alignedModel);
         }
 
         const isRunning = data.status === "CASCADE_RUN_STATUS_RUNNING" || hasActiveRunningTasks(data.runningTasks);
         const hasPending = Boolean(data.pendingInteraction || (data.canProceed && !isRunning));
+        if (data.status === "CASCADE_RUN_STATUS_ERROR" || data.hasError || data.contextMeter?.errorKind === "rate_limited") {
+          if (typeof fetchCockpitQuotas === "function" && (!window.__lastErrQuotaRefreshAt || Date.now() - window.__lastErrQuotaRefreshAt > 15000)) {
+            window.__lastErrQuotaRefreshAt = Date.now();
+            fetchCockpitQuotas(false);
+          }
+        }
 
         if (data.contextMeter && typeof updateContextMeterUI === "function") {
           updateContextMeterUI(data.contextMeter, isRunning, hasPending);
@@ -1708,6 +1722,14 @@ async function loadChat(cascadeId, isBackgroundPoll = false) {
               scheduleRenderMessages(steps, isRunning);
             }
             const alignedModel = info.desktopActiveModel || info.activeModel;
+            if (info.activeModel) {
+              window.__sessionConfirmedModels = window.__sessionConfirmedModels || {};
+              window.__sessionConfirmedModels[cascadeId] = {
+                id: info.activeModel,
+                name: info.activeModelName || info.activeModel,
+                usedTokens: info.contextMeter?.usedTokens || 0
+              };
+            }
             if (alignedModel) {
               syncActiveModel(alignedModel);
             }
