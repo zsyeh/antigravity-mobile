@@ -175,19 +175,24 @@ public struct ChatView: View {
         }
     }
 
-    /// 根据消息数量、文本总字符数与工具调用总数判定是否启用 LazyVStack：
-    /// 中短会话保持确定性零估算误差的 VStack（配合 EquatableMessageRow 与 Markdown 缓存开销极低），
-    /// 仅在超长历史或重度工具会话中启用带 scrollTargetLayout 锚点保护的 LazyVStack。
+    /// 根据消息数量、文本总字符数、LaTeX 公式密度与工具调用总数判定是否启用 LazyVStack：
+    /// 极短轻量会话保持确定性零估算误差的 VStack；
+    /// 中长会话或包含较多 LaTeX 公式的会话尽早启用带 scrollTargetLayout 锚点保护的 LazyVStack，
+    /// 避免进入会话时同步挂载全部离屏消息并一次性排空所有离屏 KaTeX 渲染。
     static func shouldUseLazyStack(for messages: [ChatMessage]) -> Bool {
-        if messages.count > 80 {
+        if messages.count > 30 {
             return true
         }
         var totalChars = 0
         var totalTools = 0
+        var mathMessages = 0
         for msg in messages {
             totalChars += msg.content.count
             totalTools += msg.toolCount
-            if totalChars > 60_000 || totalTools > 120 {
+            if msg.content.contains("$$") || msg.content.contains(#"\["#) || msg.content.contains(#"\("#) || msg.content.contains("$") {
+                mathMessages += 1
+            }
+            if totalChars > 24_000 || totalTools > 60 || mathMessages >= 5 {
                 return true
             }
         }

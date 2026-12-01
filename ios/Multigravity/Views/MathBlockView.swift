@@ -13,9 +13,9 @@ public struct MathBlockView: View {
     @Environment(\.isShareExport) private var isShareExport
     @Environment(\.shareCardUseNord) private var shareCardUseNord
     @Environment(\.shareCardThemeID) private var shareCardThemeID
+    @Environment(\.markdownAvailableWidth) private var markdownAvailableWidth
 
     @State private var rendered: RenderedMathFormula? = nil
-    @State private var didAttemptRender = false
 
     public init(latex: String, bodyScale: CGFloat = 1.0, isStreaming: Bool = false) {
         self.latex = latex
@@ -73,6 +73,21 @@ public struct MathBlockView: View {
                     formulaImage(formula)
                         .frame(maxWidth: .infinity, alignment: .center)
                         .padding(.horizontal, 14)
+                } else if let availW = markdownAvailableWidth, availW > 40 {
+                    // Known container width: skip ViewThatFits dual-pass measurement and only mount
+                    // horizontal ScrollView when the formula actually overflows horizontally.
+                    if formula.width + 28 <= availW {
+                        formulaImage(formula)
+                            .padding(.horizontal, 14)
+                            .frame(maxWidth: .infinity, alignment: .center)
+                            .padding(.vertical, 2)
+                    } else {
+                        ScrollView(.horizontal, showsIndicators: false) {
+                            formulaImage(formula)
+                                .padding(.horizontal, 14)
+                                .padding(.vertical, 2)
+                        }
+                    }
                 } else {
                     ViewThatFits(in: .horizontal) {
                         formulaImage(formula)
@@ -99,24 +114,14 @@ public struct MathBlockView: View {
                             .padding(.horizontal, 14)
                             .frame(maxWidth: .infinity, alignment: .center)
                     } else {
-                        ViewThatFits(in: .horizontal) {
-                            Text(fallbackText)
-                                .font(.system(size: 15.5 * bodyScale, design: .serif))
-                                .foregroundColor(formulaForeground)
-                                .lineSpacing(4)
-                                .multilineTextAlignment(.center)
-                                .fixedSize(horizontal: true, vertical: true)
-                                .padding(.horizontal, 14)
-                                .frame(maxWidth: .infinity, alignment: .center)
-                            ScrollView(.horizontal, showsIndicators: false) {
-                                Text(fallbackText)
-                                    .font(.system(size: 15.5 * bodyScale, design: .serif))
-                                    .foregroundColor(formulaForeground)
-                                    .lineSpacing(4)
-                                    .fixedSize(horizontal: true, vertical: true)
-                                    .padding(.horizontal, 14)
-                            }
-                        }
+                        Text(fallbackText)
+                            .font(.system(size: 15.5 * bodyScale, design: .serif))
+                            .foregroundColor(formulaForeground)
+                            .lineSpacing(4)
+                            .multilineTextAlignment(.center)
+                            .fixedSize(horizontal: false, vertical: true)
+                            .padding(.horizontal, 14)
+                            .frame(maxWidth: .infinity, minHeight: 34, alignment: .center)
                     }
                 }
             }
@@ -152,14 +157,13 @@ public struct MathBlockView: View {
         }
         .task(id: renderTaskKey) {
             if isShareExport { return }
-            if let hit = KaTeXRenderEngine.shared.cached(
+            if KaTeXRenderEngine.shared.cached(
                 latex: latex,
                 displayMode: true,
                 fontSize: fontSize,
                 isDark: effectiveIsDark
-            ) {
-                rendered = hit
-                didAttemptRender = true
+            ) != nil {
+                // Synchronous cache hit is already rendered on frame 1 in body; avoid redundant @State mutation.
                 return
             }
             if isStreaming {
@@ -174,8 +178,9 @@ public struct MathBlockView: View {
                 isDark: effectiveIsDark
             )
             guard !Task.isCancelled else { return }
-            rendered = result
-            didAttemptRender = true
+            if let result {
+                rendered = result
+            }
         }
     }
 

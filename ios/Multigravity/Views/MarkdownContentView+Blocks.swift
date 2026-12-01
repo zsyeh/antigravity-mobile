@@ -459,16 +459,52 @@ private struct AutoTableLayout: Layout {
         }
     }
 
-    func sizeThatFits(proposal: ProposedViewSize, subviews: Subviews, cache: inout ()) -> CGSize {
-        guard columnCount > 0, !subviews.isEmpty else { return .zero }
-        let widths = columnWidths(subviews, limit: containerLimit(for: proposal))
-        return CGSize(width: widths.reduce(0, +), height: rowHeights(subviews, widths: widths).reduce(0, +))
+    struct Cache {
+        var limit: CGFloat = -1
+        var subviewCount: Int = -1
+        var widths: [CGFloat] = []
+        var heights: [CGFloat] = []
+        var totalSize: CGSize = .zero
+        var isValid: Bool = false
     }
 
-    func placeSubviews(in bounds: CGRect, proposal: ProposedViewSize, subviews: Subviews, cache: inout ()) {
-        guard columnCount > 0, !subviews.isEmpty else { return }
-        let widths = columnWidths(subviews, limit: containerLimit(for: proposal))
+    func makeCache(subviews: Subviews) -> Cache {
+        Cache()
+    }
+
+    func updateCache(_ cache: inout Cache, subviews: Subviews) {
+        cache.isValid = false
+    }
+
+    private func resolvedMetrics(proposal: ProposedViewSize, subviews: Subviews, cache: inout Cache) -> (widths: [CGFloat], heights: [CGFloat], totalSize: CGSize) {
+        let limit = containerLimit(for: proposal)
+        if cache.isValid,
+           cache.subviewCount == subviews.count,
+           abs(cache.limit - limit) < 0.5 {
+            return (cache.widths, cache.heights, cache.totalSize)
+        }
+        let widths = columnWidths(subviews, limit: limit)
         let heights = rowHeights(subviews, widths: widths)
+        let totalSize = CGSize(width: widths.reduce(0, +), height: heights.reduce(0, +))
+        cache.limit = limit
+        cache.subviewCount = subviews.count
+        cache.widths = widths
+        cache.heights = heights
+        cache.totalSize = totalSize
+        cache.isValid = true
+        return (widths, heights, totalSize)
+    }
+
+    func sizeThatFits(proposal: ProposedViewSize, subviews: Subviews, cache: inout Cache) -> CGSize {
+        guard columnCount > 0, !subviews.isEmpty else { return .zero }
+        return resolvedMetrics(proposal: proposal, subviews: subviews, cache: &cache).totalSize
+    }
+
+    func placeSubviews(in bounds: CGRect, proposal: ProposedViewSize, subviews: Subviews, cache: inout Cache) {
+        guard columnCount > 0, !subviews.isEmpty else { return }
+        let metrics = resolvedMetrics(proposal: proposal, subviews: subviews, cache: &cache)
+        let widths = metrics.widths
+        let heights = metrics.heights
         var y = bounds.minY
         for (r, h) in heights.enumerated() {
             var x = bounds.minX

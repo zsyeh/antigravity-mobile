@@ -96,7 +96,8 @@ extension MessageBubbleView {
                 .padding(.top, 2)
             }
 
-            if let onInsertToParent, !agentPlainText.isEmpty {
+            let hasTextContent = !message.content.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
+            if let onInsertToParent, hasTextContent {
                 HStack {
                     Button {
                         onInsertToParent(agentPlainText)
@@ -125,27 +126,29 @@ extension MessageBubbleView {
         .clipShape(RoundedRectangle(cornerRadius: 18, style: .continuous))
         .contentShape(.contextMenuPreview, RoundedRectangle(cornerRadius: 18, style: .continuous))
         .contextMenu {
-            let plainText = agentPlainText
-            if !plainText.isEmpty, let onInsertToParent {
+            // Avoid calling expensive MarkdownPlainText.convert(message.content) eagerly during
+            // SwiftUI body evaluation; compute plain text lazily only when a menu action is tapped.
+            let hasText = !message.content.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
+            if hasText, let onInsertToParent {
                 Section {
                     Button {
-                        onInsertToParent(plainText)
+                        onInsertToParent(agentPlainText)
                     } label: {
                         Label("插入主对话", systemImage: "arrow.turn.down.left")
                     }
                 }
             }
-            if !plainText.isEmpty, let onNarrate {
+            if hasText, let onNarrate {
                 Section {
                     Button {
-                        onNarrate(plainText)
+                        onNarrate(agentPlainText)
                     } label: {
                         Label("语音播报", systemImage: "speaker.wave.2")
                     }
                 }
             }
 
-            if (onFork != nil && message.effectiveStepIndex != nil) || (!plainText.isEmpty && onAskBtw != nil) {
+            if (onFork != nil && message.effectiveStepIndex != nil) || (hasText && onAskBtw != nil) {
                 Section {
                     if let onFork, message.effectiveStepIndex != nil {
                         Button {
@@ -154,9 +157,9 @@ extension MessageBubbleView {
                             Label("分叉会话", systemImage: "arrow.triangle.branch")
                         }
                     }
-                    if !plainText.isEmpty, let onAskBtw {
+                    if hasText, let onAskBtw {
                         Button {
-                            onAskBtw(message.effectiveStepIndex, plainText)
+                            onAskBtw(message.effectiveStepIndex, agentPlainText)
                         } label: {
                             Label("旁路快问", systemImage: "questionmark.bubble")
                         }
@@ -164,16 +167,16 @@ extension MessageBubbleView {
                 }
             }
 
-            if !plainText.isEmpty || onExportMarkdown != nil || !message.imageUrls.isEmpty {
+            if hasText || onExportMarkdown != nil || !message.imageUrls.isEmpty {
                 Section {
-                    if !plainText.isEmpty {
+                    if hasText {
                         Button {
                             showTextSelectionSheet = true
                         } label: {
                             Label("选择文本", systemImage: "selection.pin.in.out")
                         }
                         Button {
-                            copyWholeText(plainText)
+                            copyWholeText(agentPlainText)
                         } label: {
                             Label("复制全文", systemImage: "doc.on.doc")
                         }
@@ -185,7 +188,7 @@ extension MessageBubbleView {
                             Label("导出MD", systemImage: "square.and.arrow.down")
                         }
                     }
-                    if !plainText.isEmpty || !message.imageUrls.isEmpty {
+                    if hasText || !message.imageUrls.isEmpty {
                         shareLongImageButton
                     }
                 }

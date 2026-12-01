@@ -25,6 +25,7 @@ final class ChatScrollHUDState {
     @ObservationIgnored weak var bottomPinner: ChatScrollBottomPinner.Coordinator? = nil
     @ObservationIgnored var lastFollowScrollAt: Date = .distantPast
     @ObservationIgnored var lastProgrammaticScrollAt: Date = .distantPast
+    @ObservationIgnored var initialSettleUntil: Date = .distantPast
     @ObservationIgnored var lastKnownVisibleMessageId: String? = nil
     @ObservationIgnored var lastMidBlankHealAt: Date = .distantPast
     @ObservationIgnored var lastAnchorMaxY: CGFloat = 0
@@ -46,6 +47,17 @@ final class ChatScrollHUDState {
 
     func markProgrammaticScroll() {
         lastProgrammaticScrollAt = Date()
+    }
+
+    func markInitialSettleWindow(seconds: TimeInterval = 3.0) {
+        let target = Date().addingTimeInterval(seconds)
+        if target > initialSettleUntil {
+            initialSettleUntil = target
+        }
+    }
+
+    var isInInitialSettleWindow: Bool {
+        Date() < initialSettleUntil
     }
 
     var isRecentlyProgrammaticScrolling: Bool {
@@ -234,6 +246,7 @@ struct ChatScrollBottomPinner: UIViewRepresentable {
                     stopFollowAnimation()
                     let wasFollowing = !scrollHUD.hasUserInteracted
                     scrollHUD.hasUserInteracted = true
+                    scrollHUD.initialSettleUntil = .distantPast
                     scrollHUD.wasScrollingDownward = false
                     scrollHUD.isUserDragging = true
                     scrollHUD.isScrollMoving = true
@@ -255,6 +268,7 @@ struct ChatScrollBottomPinner: UIViewRepresentable {
                     stopFollowAnimation()
                     let wasFollowing = !scrollHUD.hasUserInteracted
                     scrollHUD.hasUserInteracted = true
+                    scrollHUD.initialSettleUntil = .distantPast
                     scrollHUD.wasScrollingDownward = false
                     if wasFollowing {
                         onUserInterruptFollow()
@@ -270,7 +284,8 @@ struct ChatScrollBottomPinner: UIViewRepresentable {
 
         private func handleContentSizeChange(scrollView: UIScrollView, oldSize: CGSize, newSize: CGSize) {
             guard !isApplyingOffset else { return }
-            guard canPin, isStreamRunning || scrollHUD.isPacingActive else { return }
+            guard canPin else { return }
+            let isLiveStreaming = isStreamRunning || scrollHUD.isPacingActive
 
             if scrollView.isDragging {
                 let translationY = scrollView.panGestureRecognizer.translation(in: scrollView).y
@@ -278,6 +293,7 @@ struct ChatScrollBottomPinner: UIViewRepresentable {
                     stopFollowAnimation()
                     let wasFollowing = !scrollHUD.hasUserInteracted
                     scrollHUD.hasUserInteracted = true
+                    scrollHUD.initialSettleUntil = .distantPast
                     scrollHUD.wasScrollingDownward = false
                     if wasFollowing {
                         onUserInterruptFollow()
@@ -296,8 +312,7 @@ struct ChatScrollBottomPinner: UIViewRepresentable {
 
             let oldH = oldSize.height
             let newH = newSize.height
-            // 严格单向追底：仅在内容高度净增长时推进目标，绝不因高度微缩反向拽回整屏文字
-            guard oldH > 0, newH > oldH + 0.5 else { return }
+            guard oldH > 0, newH > 0 else { return }
 
             let boundsH = scrollView.bounds.height
             guard boundsH > 0 else { return }
@@ -307,10 +322,32 @@ struct ChatScrollBottomPinner: UIViewRepresentable {
             let minY = -topInset
             let oldMaxY = max(minY, oldH - boundsH + bottomInset)
             let newMaxY = max(minY, newH - boundsH + bottomInset)
-            guard newMaxY > minY + 1 else { return }
-
             let currentY = scrollView.contentOffset.y
             let distFromOldBottom = oldMaxY - currentY
+
+            if !isLiveStreaming {
+                // 空闲会话刚进入或异步 KaTeX / 图片 / 表格渲染导致内容高度变化时，
+                // 若用户仍停留在底部（未手动上翻），同步补偿 contentOffset.y 锁定底端，
+                // 彻底消除上方公式撑高导致视口“往上跑”的漂移问题。
+                let inSettleWindow = scrollHUD.isInInitialSettleWindow
+                guard inSettleWindow || distFromOldBottom <= 200 else { return }
+                if newH > oldH + 0.5 {
+                    guard newMaxY > minY + 1 else { return }
+                    let deltaH = newH - oldH
+                    let targetY = inSettleWindow ? newMaxY : min(newMaxY, max(currentY, currentY + deltaH))
+                    if targetY > currentY + 0.5 {
+                        applyOffsetY(targetY, on: scrollView)
+                    }
+                } else if newH < oldH - 0.5, currentY > newMaxY + 0.5 {
+                    applyOffsetY(newMaxY, on: scrollView)
+                }
+                return
+            }
+
+            // 严格单向追底：流式输出期间仅在内容高度净增长时推进目标，绝不因高度微缩反向拽回整屏文字
+            guard newH > oldH + 0.5 else { return }
+            guard newMaxY > minY + 1 else { return }
+
             // 仅在原本处于底部跟随窗口（或已经在平滑追底中）才继续推进；若用户停在历史区域绝不强拉
             guard distFromOldBottom <= 160 || displayLink != nil else { return }
             guard newMaxY > currentY + 0.5 else { return }
@@ -392,6 +429,7 @@ struct ChatScrollBottomPinner: UIViewRepresentable {
         private func applyOffsetY(_ y: CGFloat, on sv: UIScrollView) {
             isApplyingOffset = true
             scrollHUD.markProgrammaticScroll()
+            scrollHUD.lastQuantizedOffsetY = (y / 16).rounded() * 16
             CATransaction.begin()
             CATransaction.setDisableActions(true)
             sv.contentOffset = CGPoint(x: sv.contentOffset.x, y: y)

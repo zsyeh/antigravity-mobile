@@ -440,7 +440,9 @@ public enum MathSymbolProcessor: Sendable {
     private final class ProcessedMathCache: @unchecked Sendable {
         static let shared = ProcessedMathCache()
         private let lock = NSLock()
+        private let maxEntries = 1200
         private var cache: [Int: String] = [:]
+        private var order: [Int] = []
         
         func get(_ hash: Int) -> String? {
             lock.lock()
@@ -451,10 +453,77 @@ public enum MathSymbolProcessor: Sendable {
         func set(_ hash: Int, value: String) {
             lock.lock()
             defer { lock.unlock() }
-            if cache.count > 500 {
-                cache.removeAll(keepingCapacity: true)
+            if cache[hash] == nil {
+                if cache.count >= maxEntries {
+                    let evictCount = min(300, order.count)
+                    for i in 0..<evictCount {
+                        cache.removeValue(forKey: order[i])
+                    }
+                    order.removeFirst(evictCount)
+                }
+                order.append(hash)
             }
             cache[hash] = value
+        }
+    }
+
+    private final class CleanMathCache: @unchecked Sendable {
+        static let shared = CleanMathCache()
+        private let lock = NSLock()
+        private let maxEntries = 1500
+        private var cache: [String: String] = [:]
+        private var order: [String] = []
+
+        func get(_ key: String) -> String? {
+            lock.lock()
+            defer { lock.unlock() }
+            return cache[key]
+        }
+
+        func set(_ key: String, value: String) {
+            lock.lock()
+            defer { lock.unlock() }
+            if cache[key] == nil {
+                if cache.count >= maxEntries {
+                    let evictCount = min(400, order.count)
+                    for i in 0..<evictCount {
+                        cache.removeValue(forKey: order[i])
+                    }
+                    order.removeFirst(evictCount)
+                }
+                order.append(key)
+            }
+            cache[key] = value
+        }
+    }
+
+    private final class ComplexInlineCache: @unchecked Sendable {
+        static let shared = ComplexInlineCache()
+        private let lock = NSLock()
+        private let maxEntries = 1200
+        private var cache: [String: [(latex: String, isDisplay: Bool)]] = [:]
+        private var order: [String] = []
+
+        func get(_ key: String) -> [(latex: String, isDisplay: Bool)]? {
+            lock.lock()
+            defer { lock.unlock() }
+            return cache[key]
+        }
+
+        func set(_ key: String, value: [(latex: String, isDisplay: Bool)]) {
+            lock.lock()
+            defer { lock.unlock() }
+            if cache[key] == nil {
+                if cache.count >= maxEntries {
+                    let evictCount = min(300, order.count)
+                    for i in 0..<evictCount {
+                        cache.removeValue(forKey: order[i])
+                    }
+                    order.removeFirst(evictCount)
+                }
+                order.append(key)
+            }
+            cache[key] = value
         }
     }
     
@@ -1135,6 +1204,10 @@ public enum MathSymbolProcessor: Sendable {
     
     /// Cleans a math expression, stripping wrappers and translating LaTeX symbols
     public static func cleanMathExpression(_ input: String) -> String {
+        guard !input.isEmpty else { return input }
+        if let cached = CleanMathCache.shared.get(input) {
+            return cached
+        }
         var str = input
         
         // 1. Unwrap \text{...}, \mathrm{...}, \mathbf{...}, \textcolor{...}{...}
@@ -1246,7 +1319,9 @@ public enum MathSymbolProcessor: Sendable {
             }
         }
         
-        return str.trimmingCharacters(in: .whitespaces)
+        let trimmedResult = str.trimmingCharacters(in: .whitespaces)
+        CleanMathCache.shared.set(input, value: trimmedResult)
+        return trimmedResult
     }
     
     // MARK: - Inline Math Segmentation & Complexity Detection
@@ -1323,6 +1398,9 @@ public enum MathSymbolProcessor: Sendable {
     /// Quick check whether a raw Markdown string contains any inline math requiring KaTeX rendering.
     public static func complexInlineFormulas(in text: String) -> [(latex: String, isDisplay: Bool)] {
         guard text.contains("$") || text.contains(#"\("#) || text.contains(#"\["#) else { return [] }
+        if let cached = ComplexInlineCache.shared.get(text) {
+            return cached
+        }
         let segments = splitInlineMathPreservingCodeSpans(in: text)
         var seen = Set<String>()
         var result: [(latex: String, isDisplay: Bool)] = []
@@ -1338,6 +1416,7 @@ public enum MathSymbolProcessor: Sendable {
                 }
             }
         }
+        ComplexInlineCache.shared.set(text, value: result)
         return result
     }
     

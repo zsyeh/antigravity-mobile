@@ -38,9 +38,7 @@ struct MathAwareInlineTextView: View {
             )
             .task(id: taskKey) {
                 if isShareExport { return }
-                var updated = inlineMathImages
-                var changed = false
-                var uncached: [(latex: String, isDisplay: Bool)] = []
+                var uncached: [(key: String, latex: String, isDisplay: Bool)] = []
                 for item in complexFormulas {
                     let key = KaTeXRenderEngine.cacheKey(
                         latex: item.latex,
@@ -48,21 +46,18 @@ struct MathAwareInlineTextView: View {
                         fontSize: mathFontSize,
                         isDark: isDark
                     )
-                    if updated[key] != nil { continue }
-                    if let hit = KaTeXRenderEngine.shared.cached(
+                    if inlineMathImages[key] != nil { continue }
+                    // renderRichText already reads synchronous memory cache hits directly on frame 1,
+                    // so avoid mutating @State for already-cached formulas.
+                    if KaTeXRenderEngine.shared.cached(
                         latex: item.latex,
                         displayMode: item.isDisplay,
                         fontSize: mathFontSize,
                         isDark: isDark
-                    ) {
-                        updated[key] = hit
-                        changed = true
-                    } else {
-                        uncached.append(item)
+                    ) != nil {
+                        continue
                     }
-                }
-                if changed {
-                    inlineMathImages = updated
+                    uncached.append((key: key, latex: item.latex, isDisplay: item.isDisplay))
                 }
                 guard !uncached.isEmpty else { return }
                 if isStreaming {
@@ -70,27 +65,32 @@ struct MathAwareInlineTextView: View {
                     try? await Task.sleep(nanoseconds: 200_000_000)
                     guard !Task.isCancelled else { return }
                 }
-                var didRenderNew = false
-                for item in uncached {
-                    guard !Task.isCancelled else { return }
-                    let key = KaTeXRenderEngine.cacheKey(
-                        latex: item.latex,
-                        displayMode: item.isDisplay,
-                        fontSize: mathFontSize,
-                        isDark: isDark
-                    )
-                    if updated[key] != nil { continue }
-                    if let rendered = await KaTeXRenderEngine.shared.render(
-                        latex: item.latex,
-                        displayMode: item.isDisplay,
-                        fontSize: mathFontSize,
-                        isDark: isDark
-                    ) {
-                        updated[key] = rendered
-                        didRenderNew = true
+                // Submit all uncached formulas in this paragraph concurrently so KaTeXRenderEngine
+                // can coalesce them into a single batched atlas snapshot.
+                var newlyRendered: [String: RenderedMathFormula] = [:]
+                await withTaskGroup(of: (String, RenderedMathFormula?).self) { group in
+                    for item in uncached {
+                        group.addTask {
+                            let rendered = await KaTeXRenderEngine.shared.render(
+                                latex: item.latex,
+                                displayMode: item.isDisplay,
+                                fontSize: mathFontSize,
+                                isDark: isDark
+                            )
+                            return (item.key, rendered)
+                        }
+                    }
+                    for await (key, rendered) in group {
+                        if let rendered {
+                            newlyRendered[key] = rendered
+                        }
                     }
                 }
-                if didRenderNew && !Task.isCancelled {
+                if !newlyRendered.isEmpty && !Task.isCancelled {
+                    var updated = inlineMathImages
+                    for (k, v) in newlyRendered {
+                        updated[k] = v
+                    }
                     inlineMathImages = updated
                 }
             }

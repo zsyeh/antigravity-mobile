@@ -237,6 +237,7 @@ extension ChatView {
                     )
                 )
         }
+        .defaultScrollAnchor(.bottom, for: .initialOffset)
         .frame(maxWidth: .infinity, maxHeight: .infinity)
         .coordinateSpace(name: "ChatScrollViewSpace")
         .onPreferenceChange(ChatVisibleMessagesPreferenceKey.self) { visibleGeometries in
@@ -279,6 +280,7 @@ extension ChatView {
                         if value.translation.height > 6 {
                             let wasFollowing = !scrollHUD.hasUserInteracted
                             scrollHUD.hasUserInteracted = true
+                            scrollHUD.initialSettleUntil = .distantPast
                             scrollHUD.wasScrollingDownward = false
                             if wasFollowing {
                                 if scrollHUD.isNearBottom {
@@ -362,16 +364,22 @@ extension ChatView {
                 let prevOffsetY = scrollHUD.lastQuantizedOffsetY
                 if prevOffsetY >= 0 && !scrollHUD.isRecentlyProgrammaticScrolling {
                     let offsetDelta = metrics.quantizedOffsetY - prevOffsetY
-                    if abs(offsetDelta) >= 16 && abs(offsetDelta) < 1200 {
-                        if offsetDelta < 0 && (scrollHUD.isUserDragging || scrollHUD.isScrollMoving) {
+                    let sv = scrollHUD.underlyingScrollView
+                    let isUserDrivenScroll = scrollHUD.isUserDragging
+                        || (sv?.isDragging == true)
+                        || (sv?.isTracking == true)
+                        || (sv?.isDecelerating == true)
+                    if abs(offsetDelta) >= 16 && abs(offsetDelta) < 1200 && isUserDrivenScroll {
+                        if offsetDelta < 0 {
                             let wasFollowing = !scrollHUD.hasUserInteracted
                             scrollHUD.hasUserInteracted = true
+                            scrollHUD.initialSettleUntil = .distantPast
                             scrollHUD.wasScrollingDownward = false
                             scrollHUD.bottomPinner?.stopFollowAnimation()
                             if wasFollowing {
                                 wakeStepper()
                             }
-                        } else if offsetDelta > 0 && (scrollHUD.isUserDragging || scrollHUD.isScrollMoving) {
+                        } else if offsetDelta > 0 {
                             scrollHUD.wasScrollingDownward = true
                         }
                     }
@@ -419,6 +427,9 @@ extension ChatView {
                 await viewModel.loadMessages()
             }
             .onAppear {
+                if !preserveScrollOnReturn && !scrollHUD.hasUserInteracted {
+                    scrollHUD.markInitialSettleWindow(seconds: 3.0)
+                }
                 // 第 1 阶段：快速非动画初位定位（0.05s），避免看到历史顶部闪动
                 DispatchQueue.main.asyncAfter(deadline: .now() + 0.05) {
                     alignMessages(proxy: proxy, animated: false)
@@ -954,8 +965,8 @@ extension ChatView {
                     GeometryReader { geo in
                         let frame = geo.frame(in: .named("ChatScrollViewSpace"))
                         let isPossiblyVisible = frame.maxY >= -80 && frame.minY <= 1800
-                        let qMinY = (frame.minY / 32).rounded() * 32
-                        let qMaxY = (frame.maxY / 32).rounded() * 32
+                        let qMinY = (frame.minY / 64).rounded() * 64
+                        let qMaxY = (frame.maxY / 64).rounded() * 64
                         Color.clear.preference(
                             key: ChatVisibleMessagesPreferenceKey.self,
                             value: isPossiblyVisible ? [VisibleMessageGeometry(id: message.id, minY: qMinY, maxY: qMaxY)] : []

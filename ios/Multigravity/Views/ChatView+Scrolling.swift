@@ -20,44 +20,23 @@ extension ChatView {
         guard !viewModel.messages.isEmpty else { return }
         guard !scrollHUD.hasUserInteracted, !preserveScrollOnReturn else { return }
         hasInitiallyAligned = true
+        scrollHUD.markInitialSettleWindow(seconds: 3.0)
         smartScroll(proxy: proxy, animated: animated)
     }
     
     func smartScroll(proxy: ScrollViewProxy, animated: Bool = false) {
-        // 1. 若会话正在运行、等待回复、或有活跃后台任务，必须保持在底部展示最新任务卡片与进展
-        let isActivelyRunning = viewModel.isActivelyRunning || (initialStatus?.isRunning == true)
-        if isActivelyRunning {
-            scrollToBottom(proxy: proxy, animated: animated)
-            return
-        }
-        
-        // 2. 若最后一条消息是用户发送的，或最新一轮对话中尚无 Agent 文本回复，直接滚动到底部展示最新内容
-        if viewModel.messages.last?.sender == .user || viewModel.latestAgentMessageId == nil {
-            scrollToBottom(proxy: proxy, animated: animated)
-            return
-        }
-        
-        // 3. 判断是否需要从本轮 Agent 回复开头展示：
-        // 仅在会话处于未读、报错或等待用户交互，且存在最新的 Agent 回复时，才定位到该回复开头
-        let shouldScrollToTurnStart = viewModel.shouldScrollToTurnStartOnEntry
-            || (initialIsUnread && viewModel.latestAgentMessageId != nil)
-            || (initialStatus?.isError == true && viewModel.latestAgentMessageId != nil)
-            || (initialStatus?.needsAction == true && viewModel.latestAgentMessageId != nil)
-        
-        if shouldScrollToTurnStart {
-            scrollToTurnStart(proxy: proxy, animated: animated)
-        } else {
-            scrollToBottom(proxy: proxy, animated: animated)
-        }
+        // 统一在进入会话时稳定定位到最新消息底部，避免未读/报错/长回复被自动跳到上方导致“进会话往上跑”的意外跳变。
+        scrollToBottom(proxy: proxy, animated: animated)
     }
     
     func scrollToTurnStart(proxy: ScrollViewProxy, animated: Bool = true) {
-        // Target agent response message start when opening a chat with unread messages, error, or pending action
+        // Target agent response message start when explicitly requested
         guard let targetId = viewModel.latestAgentMessageId else {
             scrollToBottom(proxy: proxy, animated: animated)
             return
         }
         
+        scrollHUD.markProgrammaticScroll()
         if animated {
             withAnimation(.easeOut(duration: 0.22)) {
                 proxy.scrollTo(targetId, anchor: .top)
